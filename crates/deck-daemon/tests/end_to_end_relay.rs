@@ -1,0 +1,260 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use deck_discord_deck::config::DeckConfig;
+use deck_discord_deck::ipc_listener::{
+    IpcRegistry,
+    run_ipc_listeners,
+};
+use deck_discord_deck::lan_client::{
+    pair_with_pc,
+    run_connection_loop,
+};
+use deck_discord_deck::state::{
+    ConnectionState,
+    DeckState,
+};
+use deck_discord_pc::config::StubMode;
+use deck_discord_pc::detectable::DetectableDb;
+use deck_discord_pc::server::{
+    ServerContext,
+    run_tcp_listener,
+};
+use deck_discord_pc::state::DaemonState;
+use deck_discord_pc::stub_manager::StubManager;
+use deck_discord_protocol::{
+    ClientMessage,
+    Frame,
+    GameInfo,
+    SteamAppId,
+};
+use hashbrown::HashMap;
+use parking_lot::{
+    Mutex,
+    RwLock,
+};
+use tokio::io::{
+    AsyncReadExt,
+    AsyncWriteExt,
+};
+use tokio::net::{
+    TcpListener,
+    UnixListener,
+    UnixStream,
+};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn end_to_end_pairing_stub_and_ipc_relay() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Create a fake stub script so we don't depend on prebuilt binaries.
+    let fake_stub = tmp.path().join("fake-stub");
+    std::fs::write(&fake_stub, "#!/bin/sh\nsleep 5\n").expect("write stub");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_stub, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stub");
+    }
+
+    // 2. Start a mock Discord IPC echo server on the "PC".
+    let mock_discord_sock = tmp.path().join("pc-discord-ipc-0");
+    let mock_listener = UnixListener::bind(&mock_discord_sock).expect("bind mock discord ipc");
+    let shutdown = CancellationToken::new();
+    let echo_shutdown = shutdown.child_token();
+    let echo_task = tokio::spawn(async move {
+        tokio::select! {
+            () = echo_shutdown.cancelled() => {},
+            accepted = mock_listener.accept() => {
+                if let Ok((mut stream, _)) = accepted {
+                    let mut buf = [0_u8; 1024];
+                    if let Ok(n) = stream.read(&mut buf).await
+                        && n > 0
+                    {
+                        let mut reply = b"ACK:".to_vec();
+                        reply.extend_from_slice(&buf[..n]);
+                        let _ = stream.write_all(&reply).await;
+                    }
+                }
+            },
+        }
+    });
+
+    // 3. Start PC TCP relay server on ephemeral localhost port.
+    let db_json = r#"[
+        {
+            "id": "55555",
+            "name": "Test Quest Game",
+            "aliases": [],
+            "executables": [
+                { "name": "questgame/quest.exe", "os": "win32", "is_launcher": false }
+            ],
+            "third_party_skus": [
+                { "distributor": "steam", "id": "424242" }
+            ]
+        }
+    ]"#;
+    let db = DetectableDb::from_json_bytes(db_json.as_bytes()).expect("parse db");
+    let pc_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind pc tcp");
+    let pc_port = pc_listener.local_addr().expect("pc addr").port();
+
+    let pc_state = DaemonState::new(
+        "pc-test".to_owned(),
+        "test-pc".to_owned(),
+        pc_port,
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+        db.len(),
+        false,
+    );
+    let pin = pc_state.open_pairing_window(Duration::from_secs(60));
+    let stub_manager = Arc::new(Mutex::new(StubManager::new(
+        tmp.path().join("stubs"),
+        StubMode::Isolated,
+        Some(fake_stub),
+    )));
+    let pc_ctx = Arc::new(ServerContext {
+        state: Arc::clone(&pc_state),
+        db: Arc::new(RwLock::new(db)),
+        stub_manager: Arc::clone(&stub_manager),
+        custom_mappings: HashMap::new(),
+        discord_ipc_override: Some(mock_discord_sock),
+        heartbeat_timeout: Duration::from_secs(10),
+        cache_dir: tmp.path().to_path_buf(),
+    });
+    let pc_task = tokio::spawn(run_tcp_listener(
+        pc_listener,
+        pc_ctx,
+        shutdown.child_token(),
+    ));
+
+    // 4. Pair from the Deck side using the 6-digit PIN.
+    let paired = pair_with_pc("127.0.0.1", pc_port, &pin, "Steam Deck Test")
+        .await
+        .expect("pair with pc");
+    assert_eq!(paired.pc_hostname, "test-pc");
+
+    // 5. Connect authenticated Deck LAN client + Deck Unix IPC listener.
+    let deck_cfg = DeckConfig {
+        enabled: true,
+        stub_relay_enabled: true,
+        ipc_tunnel_enabled: true,
+        proton_auto_bridge: false,
+        pc_host: Some("127.0.0.1".to_owned()),
+        pc_port,
+        auth_token: Some(paired.auth_token),
+        device_name: "Steam Deck Test".to_owned(),
+        ipc_bridge_port: 0,
+        ..DeckConfig::default()
+    };
+    let deck_state = DeckState::new(&deck_cfg, String::new(), false);
+    let registry = IpcRegistry::new();
+    let (to_lan_tx, to_lan_rx) = mpsc::channel::<Frame>(64);
+
+    let deck_sock = tmp.path().join("deck-discord-ipc-0");
+    let lan_task = tokio::spawn(run_connection_loop(
+        deck_cfg,
+        Arc::clone(&deck_state),
+        Arc::clone(&registry),
+        to_lan_rx,
+        shutdown.child_token(),
+    ));
+    let ipc_task = tokio::spawn(run_ipc_listeners(
+        deck_sock.clone(),
+        0,
+        Arc::clone(&registry),
+        to_lan_tx.clone(),
+        Arc::clone(&deck_state),
+        shutdown.child_token(),
+    ));
+
+    // Wait for authenticated connection.
+    let mut rx = deck_state.subscribe();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if rx.borrow().connection_state == ConnectionState::Connected {
+                break;
+            }
+            rx.changed().await.expect("state watch open");
+        }
+    })
+    .await
+    .expect("connected to pc");
+
+    // 6. Test Option 2: GameStarted spawns stub on PC and pushes PcStatus.
+    let game = GameInfo {
+        app_id: Some(SteamAppId(424_242)),
+        name: "Test Quest Game".to_owned(),
+        install_dir: Some("TestQuest".to_owned()),
+        exe_path: "Z:\\steamapps\\common\\TestQuest\\quest.exe".to_owned(),
+        exe_name: "quest.exe".to_owned(),
+        is_proton: true,
+        is_non_steam: false,
+        launch_args: vec![],
+    };
+    to_lan_tx
+        .send(Frame::client_message(&ClientMessage::GameStarted(game)).expect("encode start"))
+        .await
+        .expect("send start");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if rx.borrow().pc_stub_running {
+                break;
+            }
+            rx.changed().await.expect("state watch open");
+        }
+    })
+    .await
+    .expect("pc stub started");
+    assert_eq!(
+        deck_state.snapshot().pc_matched_game.as_deref(),
+        Some("Test Quest Game")
+    );
+
+    // 7. Test Option 3: raw Discord IPC bytes tunnel end-to-end.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !deck_sock.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("deck socket bound");
+
+    let mut game_ipc = UnixStream::connect(&deck_sock)
+        .await
+        .expect("connect deck discord-ipc-0");
+    game_ipc
+        .write_all(b"SET_ACTIVITY:424242")
+        .await
+        .expect("send sdk frame");
+    let mut reply = [0_u8; 64];
+    let n = tokio::time::timeout(Duration::from_secs(5), game_ipc.read(&mut reply))
+        .await
+        .expect("ipc reply timeout")
+        .expect("ipc read ok");
+    assert_eq!(&reply[..n], b"ACK:SET_ACTIVITY:424242");
+
+    // 8. Test Option 2 stop & clean teardown.
+    to_lan_tx
+        .send(Frame::client_message(&ClientMessage::GameStopped).expect("encode stop"))
+        .await
+        .expect("send stop");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !rx.borrow().pc_stub_running {
+                break;
+            }
+            rx.changed().await.expect("state watch open");
+        }
+    })
+    .await
+    .expect("pc stub stopped");
+
+    shutdown.cancel();
+    let _ = lan_task.await;
+    let _ = ipc_task.await;
+    let _ = pc_task.await;
+    let _ = echo_task.await;
+}

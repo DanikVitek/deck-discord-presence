@@ -1,0 +1,145 @@
+use std::fs;
+use std::path::Path;
+
+use anyhow::{
+    Context,
+    Result,
+};
+use deck_discord_protocol::{
+    DEFAULT_DISCOVERY_PORT,
+    DEFAULT_IPC_BRIDGE_PORT,
+    DEFAULT_TCP_PORT,
+    OsKind,
+};
+use serde::{
+    Deserialize,
+    Serialize,
+};
+
+/// Persistent JSON configuration stored in `DECKY_PLUGIN_SETTINGS_DIR/settings.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct DeckConfig {
+    /// Master enable switch for the relay.
+    pub enabled: bool,
+    /// Enable Option 2 (game detection + heartbeats for PC stub process).
+    pub stub_relay_enabled: bool,
+    /// Enable Option 3 (`discord-ipc-0` SDK tunneling to PC Discord).
+    pub ipc_tunnel_enabled: bool,
+    /// Automatically launch `deck-discord-pipe-bridge.exe` into running Proton prefixes.
+    pub proton_auto_bridge: bool,
+    /// `/proc` polling interval in milliseconds (clamped to `1000..=5000`).
+    pub poll_interval_ms: u64,
+    /// Paired PC hostname or IP address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pc_host: Option<String>,
+    /// Paired PC TCP relay port.
+    pub pc_port: u16,
+    /// UDP port used for LAN auto-discovery.
+    pub discovery_port: u16,
+    /// Friendly hostname of the paired PC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pc_hostname: Option<String>,
+    /// Operating system of the paired PC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pc_os: Option<OsKind>,
+    /// Shared 256-bit hex authentication token obtained during PIN pairing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<String>,
+    /// Friendly device name reported to the PC daemon.
+    pub device_name: String,
+    /// Loopback TCP port on `127.0.0.1` for the Proton named-pipe bridge.
+    pub ipc_bridge_port: u16,
+    /// Additional executable basenames to ignore during `/proc` scanning.
+    #[serde(default)]
+    pub ignored_exes: Vec<String>,
+}
+
+impl Default for DeckConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            stub_relay_enabled: true,
+            ipc_tunnel_enabled: true,
+            proton_auto_bridge: true,
+            poll_interval_ms: 2000,
+            pc_host: None,
+            pc_port: DEFAULT_TCP_PORT,
+            discovery_port: DEFAULT_DISCOVERY_PORT,
+            pc_hostname: None,
+            pc_os: None,
+            auth_token: None,
+            device_name: default_device_name(),
+            ipc_bridge_port: DEFAULT_IPC_BRIDGE_PORT,
+            ignored_exes: Vec::new(),
+        }
+    }
+}
+
+impl DeckConfig {
+    /// Clamps user-editable intervals into safe bounds.
+    pub fn sanitize(&mut self) {
+        self.poll_interval_ms = self.poll_interval_ms.clamp(1000, 5000);
+        if self.pc_port == 0 {
+            self.pc_port = DEFAULT_TCP_PORT;
+        }
+        if self.discovery_port == 0 {
+            self.discovery_port = DEFAULT_DISCOVERY_PORT;
+        }
+        if self.ipc_bridge_port == 0 {
+            self.ipc_bridge_port = DEFAULT_IPC_BRIDGE_PORT;
+        }
+    }
+
+    /// Returns `true` when paired with a PC host and auth token.
+    #[must_use]
+    pub fn is_paired(&self) -> bool {
+        self.pc_host.as_deref().is_some_and(|h| !h.is_empty())
+            && self.auth_token.as_deref().is_some_and(|t| !t.is_empty())
+    }
+
+    /// Loads `settings.json` from `settings_dir`, creating defaults if absent.
+    pub fn load_or_create(settings_dir: &Path) -> Result<Self> {
+        let path = settings_dir.join("settings.json");
+        if path.exists() {
+            let text = fs::read_to_string(&path)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            let mut cfg: Self = serde_json::from_str(&text)
+                .with_context(|| format!("failed to parse {}", path.display()))?;
+            cfg.sanitize();
+            return Ok(cfg);
+        }
+        let cfg = Self::default();
+        cfg.save(settings_dir)?;
+        Ok(cfg)
+    }
+
+    /// Persists `settings.json` into `settings_dir` with owner-only permissions.
+    pub fn save(&self, settings_dir: &Path) -> Result<()> {
+        fs::create_dir_all(settings_dir)?;
+        let path = settings_dir.join("settings.json");
+        let serialized = serde_json::to_vec_pretty(self)?;
+        fs::write(&path, serialized)
+            .with_context(|| format!("failed to write {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+}
+
+fn default_device_name() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "Steam Deck".to_owned())
+}
