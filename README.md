@@ -1,21 +1,20 @@
 # Steam Deck Discord Activity Relay
 
-Relay your active **Steam Deck** game sessions and live **Discord SDK Rich Presence** to your **PC's Discord client over LAN** — **without Discord running on the Steam Deck**, **no SSH/socat/npiperelay setup**, **Game Mode configuration via Decky Loader 4.0**, and a **cross-platform PC daemon with system tray & OS auto-start**.
+Relay your active **Steam Deck** game sessions and live **Discord SDK Rich Presence** to your **PC's Discord client over LAN** — without running Discord on the Steam Deck or manually setting up SSH/socat/npiperelay, with **Game Mode configuration via Decky Loader** and a **cross-platform PC daemon with a system tray & OS auto-start**.
 
 ## How It Works
 
 This project combines two complementary mechanisms over a single authenticated LAN connection:
 
-- **PC Stub Process (OS Process Detection):** The Steam Deck daemon watches `/proc` and Steam library metadata (`libraryfolders.vdf`, `appmanifest_*.acf`, `shortcuts.vdf`) to detect running native, Proton, and non-Steam games and streams heartbeats to the PC daemon over LAN. The PC daemon matches the game against Discord's `applications/detectable` database and launches a tiny 0%-CPU idle executable (`deck-discord-stub`) at the game's expected relative path so your PC's Discord client detects it natively — providing official game badges, activity history, Discord Quests parity, offline Steam sessions, and non-Steam games.
-- **Discord SDK IPC Tunnel (`discord-ipc-0` + Proton Bridge):** The Steam Deck daemon listens on `/run/user/<uid>/discord-ipc-0` (for native Linux games and existing WDIB/STL setups) plus `127.0.0.1:48722` (fed from `\\.\pipe\discord-ipc-0` inside Proton/Wine prefixes by `deck-discord-pipe-bridge.exe`). Raw Discord GameSDK/Social SDK frames are multiplexed over the same authenticated LAN TCP connection straight to your PC's local Discord IPC endpoint — relaying live map, party size, timer, and Ask-to-Join Rich Presence.
+- **PC Stub Process (OS Process Detection):** The Steam Deck daemon watches `/proc` and Steam library metadata (`libraryfolders.vdf`, `appmanifest_*.acf`, `shortcuts.vdf`) to detect running native, Proton, and non-Steam games and streams heartbeats to the PC daemon over LAN. The PC daemon matches the game against Discord's `applications/detectable` database and launches a tiny 0%-CPU idle executable (`deck-discord-stub`) at the game's expected relative path so your PC's Discord client detects it natively — providing official game badges, activity history, Discord Quests support, offline Steam sessions, and non-Steam games.
+- **Discord SDK IPC Tunnel (`discord-ipc-0` + Proton Bridge):** The Steam Deck daemon listens on `/run/user/<uid>/discord-ipc-0` (for native Linux games and existing `wine-discord-ipc-bridge` / SteamTinkerLaunch setups) plus `127.0.0.1:48722` (fed from `\\.\pipe\discord-ipc-0` inside Proton/Wine prefixes by `deck-discord-pipe-bridge.exe`). Raw Discord GameSDK/Social SDK frames are multiplexed over the same authenticated LAN TCP connection straight to your PC's local Discord IPC endpoint — relaying live map, party size, timer, and Ask-to-Join Rich Presence.
 
 | Capability | PC Stub Process | SDK IPC Tunnel | Combined |
 | --- | --- | --- | --- |
 | Official Discord Game ID & Activity History | Yes | SDK games only | **Yes (all games)** |
 | Live In-Game SDK Data (Map / Party / Join) | No | Yes | **Yes** |
-| Discord Quests & Full Process Parity | Yes | No | **Yes** |
+| Discord Quests & Native Process Detection | Yes | No | **Yes** |
 | Non-Steam Games & Offline Steam Sessions | Yes | SDK games only | **Yes** |
-| Discord Installed on Steam Deck? | No | No | **No** |
 
 ---
 
@@ -24,15 +23,17 @@ This project combines two complementary mechanisms over a single authenticated L
 - **`crates/protocol`** (`deck-discord-protocol`): Shared wire protocol (length-prefixed binary framing, UDP LAN discovery on port `48720`, TCP relay on port `48721`, 6-digit PIN pairing, constant-time HMAC-SHA256 challenge-response authentication).
 - **`crates/stub`** (`deck-discord-stub`): Tiny zero-dependency, 0%-CPU idle executable hardlinked/copied into the game's expected relative executable path on the PC (unlike symlinks to `/usr/bin/sleep`, real binaries preserve `/proc/<pid>/exe` and `/proc/<pid>/cmdline`).
 - **`crates/pc-daemon`** (`deck-discord-pc`): Cross-platform PC daemon (Linux & Windows) with CLI, cached `applications/detectable` DB matcher, path-sanitized `StubManager` (`isolated` default + opt-in `steam_library` Quest mode), native Discord IPC Unix socket / named-pipe forwarding, OS auto-start (`auto-launch`), and pure-Rust system tray (native `zbus` 6 StatusNotifierItem + DBusMenu on Linux / KDE Plasma, `tray-icon` on Windows, `notify-rust` PIN notifications).
-- **`crates/deck-daemon`** (`deck-discord-deck`): Steam Deck daemon (runs as user `deck`, no root needed) that polls `/proc`, parses Steam `libraryfolders.vdf`, `appmanifest_*.acf`, and `shortcuts.vdf`, serves `/run/user/1000/discord-ipc-0` (native games & existing WDIB/STL setups) plus `127.0.0.1:48722` (for Proton containers), and auto-launches the Proton pipe bridge.
+- **`crates/deck-daemon`** (`deck-discord-deck`): Steam Deck daemon (runs as user `deck`, no root needed) that polls `/proc`, parses Steam `libraryfolders.vdf`, `appmanifest_*.acf`, and `shortcuts.vdf`, serves `/run/user/1000/discord-ipc-0` (native games & existing `wine-discord-ipc-bridge` / SteamTinkerLaunch setups) plus `127.0.0.1:48722` (for Proton containers), and auto-launches the Proton pipe bridge.
 - **`crates/proton-pipe-bridge`** (`deck-discord-pipe-bridge.exe`): Lightweight Windows binary that bridges `\\.\pipe\discord-ipc-0` inside Proton/Wine prefixes to `127.0.0.1:48722` (loopback is always shared across `pressure-vessel` containers).
 - **`decky-plugin/`**: **Decky Loader 4.0** plugin (`api_version: 1`, `@decky/api`, `@decky/ui`, Rollup 5, TypeScript 6) providing a Game Mode Quick Access Menu (QAM) UI to discover PCs, pair with a 6-digit PIN, toggle the PC stub relay and SDK IPC tunnel, configure Proton bridging, and monitor live status.
 
 ---
 
-## Prerequisites
+## Building From Source
 
-- **Rust** (stable toolchain for building, nightly `rustfmt` if contributing)
+### Build Prerequisites
+
+- **Rust** (stable toolchain)
 - **Node.js + pnpm** (for building the Decky Loader 4.0 frontend)
 - **Cross-compilation targets (recommended before packaging for Steam Deck):**
   - SteamOS glibc portability (avoids glibc version mismatches when building on newer distros like Fedora):
@@ -45,11 +46,6 @@ This project combines two complementary mechanisms over a single authenticated L
     # On Fedora:
     sudo dnf install mingw64-gcc
     ```
-- **Decky Loader 4.0** installed on the Steam Deck (Game Mode).
-
----
-
-## Building From Source
 
 ### 1. Build the PC binaries
 
@@ -95,7 +91,7 @@ Optional flags:
 
 ---
 
-## PC Setup — Linux (Fedora First)
+## PC Setup — Linux
 
 ### 1. Install the binaries
 
@@ -120,7 +116,7 @@ sudo firewall-cmd --reload
 ### 3. Discord package caveat on Linux
 
 - **PC Stub Process (OS process detection & Discord Quests):** Discord must be installed as a **native package** (RPM / `.tar.gz` / distro package), **not Flatpak**. Flatpak sandboxing isolates `/proc` and blocks native process detection.
-- **SDK IPC Tunnel (`discord-ipc-0` SDK Rich Presence):** Works with both native and Flatpak/Snap Discord — `deck-discord-pc` automatically probes:
+- **SDK IPC Tunnel (`discord-ipc-0` Rich Presence):** Works with both native and Flatpak/Snap Discord — `deck-discord-pc` automatically probes:
   - `$XDG_RUNTIME_DIR/discord-ipc-0..9`
   - `$XDG_RUNTIME_DIR/app/com.discordapp.Discord/discord-ipc-0..9`
   - `$XDG_RUNTIME_DIR/snap.discord/discord-ipc-0..9`
@@ -188,9 +184,11 @@ This adds a startup entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\
 
 ## Steam Deck Setup (Decky Loader 4.0)
 
+Requires **Decky Loader 4.0** installed on the Steam Deck (Game Mode).
+
 ### 1. Install the plugin `.zip`
 
-Copy `dist-packages/deck-discord-presence-decky.zip` to the Deck (or serve/install directly):
+Copy `dist-packages/deck-discord-presence-decky.zip` to your Steam Deck:
 
 1. Open **Decky Loader** settings in Game Mode → **Developer** → **Install Plugin from ZIP**.
 2. Select `deck-discord-presence-decky.zip` and confirm.
@@ -209,7 +207,7 @@ Copy `dist-packages/deck-discord-presence-decky.zip` to the Deck (or serve/insta
 ### 3. Proton Discord SDK IPC Bridging
 
 - **Automatic mode (default):** With **Proton Auto-Bridge** enabled, `deck-discord-deck` automatically spawns `deck-discord-pipe-bridge.exe` into running Proton prefixes (`steam-runtime-launch-client` when available, falling back to `proton runinprefix`).
-- **Games that connect to Discord SDK at millisecond 0 of startup:** Copy the optional launch command shown in the plugin's **Proton Launch Helper** section into that game's Steam Properties → **Launch Options**:
+- **Games that connect to Discord SDK immediately on startup:** Copy the optional launch command shown in the plugin's **Proton Launch Helper** section into that game's Steam Properties → **Launch Options**:
   ```bash
   ~/.local/share/deck-discord-presence/proton-bridge.sh %command%
   ```
@@ -266,7 +264,7 @@ Then unpair and re-pair from the Decky QAM panel.
 ## Verification Checklist
 
 1. **PC daemon & DB:** Run `deck-discord-pc status` — confirm `detectable_db_count > 0` and tray icon is visible.
-2. **PC Stub Process (process detection parity):** Launch a game on Steam Deck → open PC Discord **Settings → Registered Games** → confirm the game appears automatically with its verified badge and clears when you exit.
+2. **PC Stub Process (native process detection):** Launch a game on Steam Deck → open PC Discord **Settings → Registered Games** → confirm the game appears automatically with its verified badge and clears when you exit.
 3. **SDK IPC Tunnel (`discord-ipc-0`):** On Steam Deck, verify the forwarded socket exists:
    ```bash
    ls -l /run/user/1000/discord-ipc-0
@@ -291,9 +289,14 @@ Then unpair and re-pair from the Decky QAM panel.
 
 ## Development
 
-Project formatting & lint standards:
-- Nightly `rustfmt` (`rustfmt.toml` with `edition = "2024"`, vertical module-grouped imports)
-- `clippy::disallowed_types` configured in `clippy.toml` preferring `hashbrown` and `parking_lot` over `std` equivalents
+Additional contributor tools:
+- **Nightly `rustfmt`** (`rustfmt.toml` with `edition = "2024"`, vertical module-grouped imports)
+- **`uv`** (manages the Python 3.11 venv with `ruff` and `basedpyright` for `decky-plugin/main.py`)
+
+Key Clippy lints enabled in `Cargo.toml` / `clippy.toml`:
+- `disallowed_types` (prefer `hashbrown` and `parking_lot` over `std` equivalents)
+- `std_instead_of_core` and `non_std_lazy_statics`
+- `allow_attributes` and `allow_attributes_without_reason` (prefer `#[expect(..., reason = "...")]`)
 
 ```bash
 cargo +nightly fmt --all -- --check
