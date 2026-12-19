@@ -336,6 +336,7 @@ fn escape_vdf(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::detectable::MatchSource;
 
     #[test]
