@@ -1,3 +1,5 @@
+allow-expect-in-tests = true
+allow-unwrap-in-tests = true
 disallowed-types = [
     { path = "std::collections::HashMap", replacement = "hashbrown::HashMap", reason = "prefer `hashbrown::HashMap`" },
     { path = "std::collections::HashSet", replacement = "hashbrown::HashSet", reason = "prefer `hashbrown::HashSet`" },
