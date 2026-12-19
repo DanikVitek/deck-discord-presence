@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  rust-fmt:
+    name: Rust Format (nightly)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt
+      - name: Check formatting
+        run: cargo +nightly fmt --all -- --check
+
+  rust-linux:
+    name: Rust Lint & Test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked
+
+  rust-windows:
+    name: Rust Lint & Test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: >-
+          cargo clippy --locked
+          -p deck-discord-protocol
+          -p deck-discord-stub
+          -p deck-discord-pc
+          -p deck-discord-pipe-bridge
+          --all-targets -- -D warnings
+      - name: Test
+        run: >-
+          cargo test --locked
+          -p deck-discord-protocol
+          -p deck-discord-stub
+          -p deck-discord-pc
+          -p deck-discord-pipe-bridge
+
+  decky-frontend:
+    name: Decky Frontend (TypeScript & Rollup)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: decky-plugin/pnpm-lock.yaml
+      - name: Install dependencies
+        run: pnpm --dir decky-plugin install --frozen-lockfile
+      - name: Typecheck
+        run: pnpm --dir decky-plugin run typecheck
+      - name: Build
+        run: pnpm --dir decky-plugin run build
+
+  decky-python:
+    name: Decky Backend (Python)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: decky-plugin
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          enable-cache: true
+          cache-dependency-glob: decky-plugin/uv.lock
+      - name: Sync environment
+        run: uv sync --frozen
+      - name: Check formatting
+        run: uv run ruff format --check main.py
+      - name: Lint
+        run: uv run ruff check main.py
+      - name: Typecheck
+        run: uv run basedpyright

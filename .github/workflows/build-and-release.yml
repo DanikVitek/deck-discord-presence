@@ -1,0 +1,150 @@
+name: Build and Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build-pc-linux:
+    name: Build PC Binaries (Linux x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --release --locked -p deck-discord-pc -p deck-discord-stub
+      - name: Package archive
+        run: |
+          set -euo pipefail
+          STAGE="dist-packages/stage/deck-discord-pc-linux-x86_64"
+          rm -rf dist-packages/stage
+          mkdir -p "$STAGE"
+          install -m755 target/release/deck-discord-pc "$STAGE/deck-discord-pc"
+          install -m755 target/release/deck-discord-stub "$STAGE/deck-discord-stub"
+          cp README.md "$STAGE/README.md"
+          tar -C dist-packages/stage -czf dist-packages/deck-discord-pc-linux-x86_64.tar.gz deck-discord-pc-linux-x86_64
+          rm -rf dist-packages/stage
+      - uses: actions/upload-artifact@v7
+        with:
+          path: dist-packages/deck-discord-pc-linux-x86_64.tar.gz
+          archive: false
+
+  build-pc-windows:
+    name: Build PC Binaries (Windows x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --release --locked -p deck-discord-pc -p deck-discord-stub
+      - name: Package archive
+        shell: pwsh
+        run: |
+          $stage = "dist-packages/stage/deck-discord-pc-windows-x86_64"
+          if (Test-Path "dist-packages/stage") { Remove-Item -Recurse -Force "dist-packages/stage" }
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Copy-Item "target/release/deck-discord-pc.exe" "$stage/deck-discord-pc.exe"
+          Copy-Item "target/release/deck-discord-stub.exe" "$stage/deck-discord-stub.exe"
+          Copy-Item "README.md" "$stage/README.md"
+          Compress-Archive -Path $stage -DestinationPath "dist-packages/deck-discord-pc-windows-x86_64.zip" -Force
+          Remove-Item -Recurse -Force "dist-packages/stage"
+      - uses: actions/upload-artifact@v7
+        with:
+          path: dist-packages/deck-discord-pc-windows-x86_64.zip
+          archive: false
+
+  bundle-decky-plugin:
+    name: Bundle Decky Plugin
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install packaging and cross-compile tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 zip unzip
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl,x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: decky-plugin/pnpm-lock.yaml
+      - name: Install frontend dependencies
+        run: pnpm --dir decky-plugin install --frozen-lockfile
+      - name: Package Decky plugin
+        run: ./scripts/package-decky-plugin.sh
+      - name: Verify bundle contents
+        run: |
+          set -euo pipefail
+          ZIP="dist-packages/deck-discord-presence-decky.zip"
+          CONTENTS="$(unzip -Z1 "$ZIP")"
+          for required in \
+            deck-discord-presence/plugin.json \
+            deck-discord-presence/package.json \
+            deck-discord-presence/main.py \
+            deck-discord-presence/dist/index.js \
+            deck-discord-presence/bin/deck-discord-deck \
+            deck-discord-presence/bin/deck-discord-pipe-bridge.exe; do
+            if ! grep -Fxq "$required" <<<"$CONTENTS"; then
+              echo "Missing expected file in $ZIP: $required" >&2
+              exit 1
+            fi
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          path: dist-packages/deck-discord-presence-decky.zip
+          archive: false
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - build-pc-linux
+      - build-pc-windows
+      - bundle-decky-plugin
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+          skip-decompress: true
+      - name: Generate SHA-256 checksums
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v3
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/deck-discord-pc-linux-x86_64.tar.gz
+            release-assets/deck-discord-pc-windows-x86_64.zip
+            release-assets/deck-discord-presence-decky.zip
+            release-assets/SHA256SUMS.txt
