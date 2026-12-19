@@ -23,8 +23,8 @@ impl TrayIconKind {
 }
 
 /// Generates a 32×32 circular badge icon in RGBA byte order (used on Windows).
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 #[must_use]
-#[allow(dead_code)]
 pub fn rgba_icon(kind: TrayIconKind) -> Vec<u8> {
     let size: i32 = 32;
     let (r, g, b) = kind.color();
@@ -54,8 +54,8 @@ pub fn rgba_icon(kind: TrayIconKind) -> Vec<u8> {
 }
 
 /// Generates a 32×32 circular badge icon in ARGB32 network byte order (used by Linux SNI tray).
+#[cfg(target_os = "linux")]
 #[must_use]
-#[allow(dead_code)]
 pub fn argb_icon(kind: TrayIconKind) -> Vec<u8> {
     let rgba = rgba_icon(kind);
     let mut argb = Vec::with_capacity(rgba.len());

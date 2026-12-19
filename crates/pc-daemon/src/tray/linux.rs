@@ -1,6 +1,9 @@
 // `#[zbus::interface]` expands to a sibling `Interface` impl that uses
 // `std::collections::HashMap` internally.
-#![allow(clippy::disallowed_types)]
+#![expect(
+    clippy::disallowed_types,
+    reason = "#[zbus::interface] expands to a sibling Interface impl referencing std::collections::HashMap"
+)]
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
@@ -119,7 +122,10 @@ struct SniItem {
     state: Arc<DaemonState>,
 }
 
-#[allow(clippy::unused_self)]
+#[expect(
+    clippy::unused_self,
+    reason = "#[zbus::interface] requires &self receiver on D-Bus methods and properties"
+)]
 #[interface(name = "org.kde.StatusNotifierItem")]
 impl SniItem {
     fn context_menu(&self, x: i32, y: i32) -> zbus::fdo::Result<()> {
@@ -248,7 +254,11 @@ struct DbusMenu {
     revision: Arc<AtomicU32>,
 }
 
-#[allow(clippy::unused_self, clippy::needless_pass_by_value)]
+#[expect(
+    clippy::unused_self,
+    clippy::needless_pass_by_value,
+    reason = "#[zbus::interface] requires &self and owned D-Bus deserialized arguments"
+)]
 #[interface(name = "com.canonical.dbusmenu")]
 impl DbusMenu {
     fn get_layout(

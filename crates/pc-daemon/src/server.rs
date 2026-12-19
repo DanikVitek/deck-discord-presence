@@ -111,7 +111,10 @@ pub async fn run_tcp_listener(
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "connection handshake and multiplexed select loop are clearest inline"
+)]
 async fn handle_connection(
     stream: TcpStream,
     peer: SocketAddr,

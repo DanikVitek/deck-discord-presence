@@ -231,7 +231,10 @@ fn handle_config(config_path: &Path, action: ConfigAction) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "daemon startup wiring and main shutdown select loop"
+)]
 async fn run_daemon(
     config_path: &Path,
     runtime_dir: &Path,

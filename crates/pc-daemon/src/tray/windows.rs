@@ -124,7 +124,10 @@ pub fn spawn(
     Ok(())
 }
 
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "Win32 PeekMessageW/TranslateMessage/DispatchMessageW FFI message pump"
+)]
 fn pump_win32_messages(msg: &mut MSG) {
     // SAFETY: `msg` is a valid, aligned `MSG` struct and null `HWND` pumps all
     // queued messages for the current tray thread's message loop.
