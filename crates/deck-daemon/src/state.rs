@@ -48,7 +48,10 @@ pub struct DeckStateSnapshot {
 
 /// Redacted view of [`DeckConfig`] sent to the UI (never exposes the raw `auth_token`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors independent boolean toggles serialized to the Decky QAM UI"
+)]
 pub struct ConfigView {
     pub enabled: bool,
     pub stub_relay_enabled: bool,

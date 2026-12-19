@@ -19,7 +19,10 @@ use serde::{
 /// Persistent JSON configuration stored in `DECKY_PLUGIN_SETTINGS_DIR/settings.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors independent user-facing boolean toggles in settings.json"
+)]
 pub struct DeckConfig {
     /// Master enable switch for the relay.
     pub enabled: bool,

@@ -117,7 +117,10 @@ pub fn default_unix_socket_path(runtime_dir_override: Option<&Path>) -> PathBuf 
         return PathBuf::from(xdg).join("discord-ipc-0");
     }
     // SAFETY: `getuid` has no preconditions and cannot fail or cause UB.
-    #[allow(unsafe_code)]
+    #[expect(
+        unsafe_code,
+        reason = "calling libc::getuid to resolve /run/user/<uid> fallback path"
+    )]
     let uid = unsafe { libc::getuid() };
     PathBuf::from(format!("/run/user/{uid}/discord-ipc-0"))
 }

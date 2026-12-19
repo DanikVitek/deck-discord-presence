@@ -241,7 +241,10 @@ pub async fn run_connection_loop(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal session helper passing borrowed config fields and shared handles"
+)]
 async fn run_single_session(
     host: &str,
     port: u16,

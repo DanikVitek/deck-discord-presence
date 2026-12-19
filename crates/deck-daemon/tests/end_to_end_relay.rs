@@ -45,7 +45,10 @@ use tokio::net::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "full end-to-end test covering pairing, Option 2 stub, Option 3 IPC, and teardown"
+)]
 #[tokio::test]
 async fn end_to_end_pairing_stub_and_ipc_relay() {
     let tmp = tempfile::tempdir().expect("tempdir");

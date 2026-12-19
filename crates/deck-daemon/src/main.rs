@@ -98,7 +98,10 @@ struct ManualConnectParams {
     token: String,
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "CLI initialization, worker startup, and NDJSON RPC event loop"
+)]
 #[tokio::main]
 async fn main() -> Result<()> {
     // Always write tracing logs to stderr so stdout stays pure NDJSON for Decky.
@@ -366,7 +369,11 @@ fn spawn_workers(
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "central RPC method dispatcher mutating daemon config and workers"
+)]
 async fn handle_rpc(
     req: RpcRequest,
     config: &mut DeckConfig,
@@ -568,7 +575,10 @@ async fn handle_rpc(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper coordinating worker restart across shared handles"
+)]
 async fn restart_workers(
     config: &DeckConfig,
     state: &Arc<DeckState>,
