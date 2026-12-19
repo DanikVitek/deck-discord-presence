@@ -10,7 +10,7 @@
       "lan",
       "utility"
     ],
-    "description": "Relay Steam Deck game activity (via a PC stub process) and live Discord SDK Rich Presence (via a discord-ipc-0 LAN tunnel and Proton bridge) to your PC over LAN.",
+    "description": "Relay Steam Deck game activity through a PC stub process and live Discord SDK Rich Presence through a discord-ipc-0 LAN tunnel and Proton bridge.",
     "image": ""
   }
 }

@@ -1,7 +1,7 @@
 {
   "name": "deck-discord-presence",
   "version": "0.1.0",
-  "description": "Decky Loader 4.0 plugin for relaying Steam Deck game activity and Discord SDK Rich Presence to a PC over LAN.",
+  "description": "Decky Loader 4.0 plugin that relays Steam Deck game activity and Discord SDK Rich Presence to a PC over LAN.",
   "type": "module",
   "scripts": {
     "build": "rollup -c",
