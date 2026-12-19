@@ -1,0 +1,195 @@
+import { toaster } from "@decky/api";
+import {
+  ButtonItem,
+  PanelSection,
+  PanelSectionRow,
+  TextField,
+} from "@decky/ui";
+import React, { FC, useState } from "react";
+
+import {
+  connectManual,
+  DeckStateSnapshot,
+  DiscoveredPc,
+  discoverPcs,
+  pairPc,
+  unpairPc,
+} from "../backend";
+
+interface PairingSectionProps {
+  state: DeckStateSnapshot;
+  onStateChange: (next: DeckStateSnapshot) => void;
+}
+
+export const PairingSection: FC<PairingSectionProps> = ({
+  state,
+  onStateChange,
+}) => {
+  const [scanning, setScanning] = useState(false);
+  const [pairing, setPairing] = useState(false);
+  const [pcs, setPcs] = useState<DiscoveredPc[]>([]);
+  const [selectedPc, setSelectedPc] = useState<DiscoveredPc | null>(null);
+  const [pin, setPin] = useState("");
+  const [showManual, setShowManual] = useState(false);
+  const [manualHost, setManualHost] = useState(state.config.pc_host ?? "");
+  const [manualPort, setManualPort] = useState(String(state.config.pc_port || 48721));
+  const [manualToken, setManualToken] = useState("");
+
+  const handleScan = async () => {
+    setScanning(true);
+    try {
+      const found = await discoverPcs();
+      setPcs(found);
+      if (found.length === 1) {
+        setSelectedPc(found[0]);
+      }
+      toaster.toast({
+        title: "LAN Scan Complete",
+        body:
+          found.length > 0
+            ? `Found ${found.length} PC(s).`
+            : "No PC daemons responded on UDP 48720.",
+      });
+    } catch (err) {
+      toaster.toast({ title: "Scan Failed", body: String(err) });
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handlePair = async () => {
+    if (!selectedPc) return;
+    setPairing(true);
+    try {
+      const next = await pairPc(selectedPc.ip, selectedPc.tcp_port, pin);
+      onStateChange(next);
+      setPin("");
+      setSelectedPc(null);
+      toaster.toast({
+        title: "Paired",
+        body: `Connected to ${next.config.pc_hostname ?? selectedPc.hostname}.`,
+      });
+    } catch (err) {
+      toaster.toast({ title: "Pairing Failed", body: String(err) });
+    } finally {
+      setPairing(false);
+    }
+  };
+
+  const handleManualConnect = async () => {
+    const portNum = Number.parseInt(manualPort, 10) || 48721;
+    setPairing(true);
+    try {
+      const next = await connectManual(manualHost.trim(), portNum, manualToken.trim());
+      onStateChange(next);
+      setManualToken("");
+      toaster.toast({ title: "Manual Config Saved", body: `Host: ${manualHost}` });
+    } catch (err) {
+      toaster.toast({ title: "Connection Failed", body: String(err) });
+    } finally {
+      setPairing(false);
+    }
+  };
+
+  const handleUnpair = async () => {
+    try {
+      const next = await unpairPc();
+      onStateChange(next);
+      toaster.toast({ title: "Unpaired", body: "Cleared saved PC credentials." });
+    } catch (err) {
+      toaster.toast({ title: "Unpair Failed", body: String(err) });
+    }
+  };
+
+  return (
+    <PanelSection title="PC Discovery & Pairing">
+      <PanelSectionRow>
+        <ButtonItem layout="below" disabled={scanning} onClick={handleScan}>
+          {scanning ? "Scanning LAN…" : "Scan LAN for PCs"}
+        </ButtonItem>
+      </PanelSectionRow>
+
+      {pcs.map((pc) => (
+        <PanelSectionRow key={pc.pc_id}>
+          <ButtonItem
+            layout="below"
+            description={`${pc.ip}:${pc.tcp_port} • ${pc.os}${pc.pairing_open ? " • Pairing Open" : ""}`}
+            onClick={() => setSelectedPc(pc)}
+          >
+            {selectedPc?.pc_id === pc.pc_id ? `✓ ${pc.hostname}` : pc.hostname}
+          </ButtonItem>
+        </PanelSectionRow>
+      ))}
+
+      {selectedPc && (
+        <>
+          <PanelSectionRow>
+            <TextField
+              label={`6-Digit PIN for ${selectedPc.hostname}`}
+              value={pin}
+              onChange={(e) => setPin(e.target.value)}
+            />
+          </PanelSectionRow>
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              disabled={pairing || pin.replace(/\D/g, "").length !== 6}
+              onClick={handlePair}
+            >
+              {pairing ? "Pairing…" : `Pair with ${selectedPc.hostname}`}
+            </ButtonItem>
+          </PanelSectionRow>
+        </>
+      )}
+
+      <PanelSectionRow>
+        <ButtonItem layout="below" onClick={() => setShowManual((v) => !v)}>
+          {showManual ? "Hide Manual Connection" : "Manual IP & Token Setup"}
+        </ButtonItem>
+      </PanelSectionRow>
+
+      {showManual && (
+        <>
+          <PanelSectionRow>
+            <TextField
+              label="PC IP / Hostname"
+              value={manualHost}
+              onChange={(e) => setManualHost(e.target.value)}
+            />
+          </PanelSectionRow>
+          <PanelSectionRow>
+            <TextField
+              label="TCP Port"
+              value={manualPort}
+              onChange={(e) => setManualPort(e.target.value)}
+            />
+          </PanelSectionRow>
+          <PanelSectionRow>
+            <TextField
+              label="Auth Token (from `config show-token`)"
+              value={manualToken}
+              onChange={(e) => setManualToken(e.target.value)}
+            />
+          </PanelSectionRow>
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              disabled={pairing || !manualHost.trim() || !manualToken.trim()}
+              onClick={handleManualConnect}
+            >
+              Save & Connect
+            </ButtonItem>
+          </PanelSectionRow>
+        </>
+      )}
+
+      {state.config.paired && (
+        <PanelSectionRow>
+          <ButtonItem layout="below" onClick={handleUnpair}>
+            Unpair Current PC
+          </ButtonItem>
+        </PanelSectionRow>
+      )}
+    </PanelSection>
+  );
+};

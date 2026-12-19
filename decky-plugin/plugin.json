@@ -1,0 +1,17 @@
+{
+  "$schema": "https://decky.xyz/schema/plugin.json",
+  "name": "Discord Presence Relay",
+  "author": "DanikVitek",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": [
+      "discord",
+      "rich-presence",
+      "lan",
+      "utility"
+    ],
+    "description": "Relay Steam Deck game activity (Option 2 stub process) and live Discord SDK Rich Presence (Option 3 discord-ipc-0 tunnel + Proton bridge) to your PC over LAN.",
+    "image": ""
+  }
+}
