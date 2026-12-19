@@ -77,7 +77,17 @@ export const PairingSection: FC<PairingSectionProps> = ({
   };
 
   const handleManualConnect = async () => {
-    const portNum = Number.parseInt(manualPort, 10) || 48721;
+    const trimmedPort = manualPort.trim();
+    const portNum = /^\d+$/.test(trimmedPort)
+      ? Number.parseInt(trimmedPort, 10)
+      : Number.NaN;
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      toaster.toast({
+        title: "Invalid Port",
+        body: "Enter a TCP port between 1 and 65535.",
+      });
+      return;
+    }
     setPairing(true);
     try {
       const next = await connectManual(manualHost.trim(), portNum, manualToken.trim());

@@ -60,7 +60,7 @@ class Plugin:
 			stdout=asyncio.subprocess.PIPE,
 			stderr=asyncio.subprocess.PIPE,
 		)
-		if proc.stdout is None or proc.stderr is None:
+		if proc.stdin is None or proc.stdout is None or proc.stderr is None:
 			proc.terminate()
 			await proc.wait()
 			decky.logger.error("Failed to attach stdio pipes to %s", binary)
@@ -70,6 +70,12 @@ class Plugin:
 		self._reader_task = asyncio.create_task(self._read_stdout(proc.stdout))
 		self._stderr_task = asyncio.create_task(self._read_stderr(proc.stderr))
 		decky.logger.info("Spawned deck-discord-deck (pid=%s)", proc.pid)
+
+	def _fail_pending(self, message: str) -> None:
+		for fut in self._pending.values():
+			if not fut.done():
+				fut.set_exception(RuntimeError(message))
+		self._pending.clear()
 
 	async def _stop_daemon(self) -> None:
 		proc = self._proc
@@ -84,8 +90,11 @@ class Plugin:
 					async with self._write_lock:
 						proc.stdin.write(encoded)
 						await proc.stdin.drain()
+						proc.stdin.close()
 				await asyncio.wait_for(proc.wait(), timeout=3.0)
 			except (TimeoutError, BrokenPipeError, OSError):
+				if proc.stdin is not None and not proc.stdin.is_closing():
+					proc.stdin.close()
 				proc.terminate()
 				try:
 					await asyncio.wait_for(proc.wait(), timeout=2.0)
@@ -93,16 +102,17 @@ class Plugin:
 					proc.kill()
 					await proc.wait()
 
+		tasks: list[asyncio.Task[None]] = []
 		for task in (self._reader_task, self._stderr_task):
 			if task is not None and not task.done():
 				task.cancel()
+				tasks.append(task)
+		if tasks:
+			_ = await asyncio.gather(*tasks, return_exceptions=True)
 		self._reader_task = None
 		self._stderr_task = None
 
-		for fut in self._pending.values():
-			if not fut.done():
-				fut.set_exception(RuntimeError("daemon stopped"))
-		self._pending.clear()
+		self._fail_pending("daemon stopped")
 
 	async def _read_stdout(self, stdout: asyncio.StreamReader) -> None:
 		try:
@@ -129,8 +139,11 @@ class Plugin:
 					if isinstance(event_name, str):
 						await decky.emit(event_name, payload)
 				elif "id" in msg:
-					req_id = int(msg["id"])
-					fut = self._pending.pop(req_id, None)
+					raw_id = msg["id"]
+					if not isinstance(raw_id, int) or isinstance(raw_id, bool):
+						decky.logger.warning("Invalid NDJSON response id: %r", raw_id)
+						continue
+					fut = self._pending.pop(raw_id, None)
 					if fut is not None and not fut.done():
 						if msg.get("ok"):
 							fut.set_result(msg.get("result"))
@@ -140,6 +153,8 @@ class Plugin:
 			pass
 		except Exception as exc:
 			decky.logger.error("stdout reader failed: %s", exc)
+		finally:
+			self._fail_pending("daemon exited unexpectedly")
 
 	async def _read_stderr(self, stderr: asyncio.StreamReader) -> None:
 		try:
@@ -173,8 +188,11 @@ class Plugin:
 		fut: asyncio.Future[Any] = loop.create_future()
 		self._pending[req_id] = fut
 
-		await self._send_raw({"id": req_id, "method": method, "params": params or {}})
-		return await asyncio.wait_for(fut, timeout=15.0)
+		try:
+			await self._send_raw({"id": req_id, "method": method, "params": params or {}})
+			return await asyncio.wait_for(fut, timeout=15.0)
+		finally:
+			self._pending.pop(req_id, None)
 
 	# Exposed @decky/api RPC methods
 

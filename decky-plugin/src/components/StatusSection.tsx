@@ -21,7 +21,6 @@ function formatConnectionBadge(status: ConnectionState): {
     case "disabled":
       return { label: "Disabled", color: "#8e9297" };
     case "not_paired":
-    default:
       return { label: "Not Paired", color: "#faa61a" };
   }
 }
