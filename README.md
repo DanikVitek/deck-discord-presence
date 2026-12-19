@@ -18,7 +18,7 @@ This project combines **Option 2** and **Option 3**:
 
 - **`crates/protocol`** (`deck-discord-protocol`): Shared wire protocol (length-prefixed binary framing, UDP LAN discovery on port `48720`, TCP relay on port `48721`, 6-digit PIN pairing, constant-time HMAC-SHA256 challenge-response authentication).
 - **`crates/stub`** (`deck-discord-stub`): Tiny zero-dependency, 0%-CPU idle executable hardlinked/copied into the game's expected relative executable path on the PC (unlike symlinks to `/usr/bin/sleep`, real binaries preserve `/proc/<pid>/exe` and `/proc/<pid>/cmdline`).
-- **`crates/pc-daemon`** (`deck-discord-pc`): Cross-platform PC daemon (Linux & Windows) with CLI, cached `applications/detectable` DB matcher, path-sanitized `StubManager` (`isolated` default + opt-in `steam_library` Quest mode), native Discord IPC Unix socket / named-pipe forwarding, OS auto-start (`auto-launch`), and pure-Rust system tray (`ksni` StatusNotifierItem on Linux / KDE Plasma, `tray-icon` on Windows, `notify-rust` PIN notifications).
+- **`crates/pc-daemon`** (`deck-discord-pc`): Cross-platform PC daemon (Linux & Windows) with CLI, cached `applications/detectable` DB matcher, path-sanitized `StubManager` (`isolated` default + opt-in `steam_library` Quest mode), native Discord IPC Unix socket / named-pipe forwarding, OS auto-start (`auto-launch`), and pure-Rust system tray (native `zbus` 6 StatusNotifierItem + DBusMenu on Linux / KDE Plasma, `tray-icon` on Windows, `notify-rust` PIN notifications).
 - **`crates/deck-daemon`** (`deck-discord-deck`): Steam Deck daemon (runs as user `deck`, no root needed) that polls `/proc`, parses Steam `libraryfolders.vdf`, `appmanifest_*.acf`, and `shortcuts.vdf`, serves `/run/user/1000/discord-ipc-0` (native games & existing WDIB/STL setups) plus `127.0.0.1:48722` (for Proton containers), and auto-launches the Proton pipe bridge.
 - **`crates/proton-pipe-bridge`** (`deck-discord-pipe-bridge.exe`): Lightweight Windows binary that bridges `\\.\pipe\discord-ipc-0` inside Proton/Wine prefixes to `127.0.0.1:48722` (loopback is always shared across `pressure-vessel` containers).
 - **`decky-plugin/`**: **Decky Loader 4.0** plugin (`api_version: 1`, `@decky/api`, `@decky/ui`, Rollup 5, TypeScript 6) providing a Game Mode Quick Access Menu (QAM) UI to discover PCs, pair with a 6-digit PIN, toggle Options 2 & 3, configure Proton bridging, and monitor live status.
@@ -129,7 +129,7 @@ Run once interactively to generate `config.toml` and download Discord's detectab
 deck-discord-pc run
 ```
 
-A system tray icon appears in KDE Plasma / Wayland (via StatusNotifierItem/`ksni`, no GTK/AppIndicator C library required). Use `--no-tray` when running headless over SSH.
+A system tray icon appears in KDE Plasma / Wayland (via native `zbus` 6 StatusNotifierItem + DBusMenu, no GTK/AppIndicator C library required). Use `--no-tray` when running headless over SSH.
 
 Enable automatic start on login (default `systemd --user`, or pass `--mode xdg` for `~/.config/autostart/`):
 
