@@ -17,6 +17,10 @@ line-length = 100
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "ASYNC", "SIM", "PIE"]
+ignore = ["W191"]
+
+[tool.ruff.format]
+indent-style = "tab"
 
 [tool.basedpyright]
 pythonVersion = "3.11"
