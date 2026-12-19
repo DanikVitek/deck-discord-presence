@@ -1,0 +1,7 @@
+target/
+decky-plugin/node_modules/
+decky-plugin/dist/
+decky-plugin/bin/
+dist-packages/
+chat-export.pdf
+.DS_Store

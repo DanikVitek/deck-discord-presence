@@ -1,0 +1,7 @@
+disallowed-types = [
+    { path = "std::collections::HashMap", replacement = "hashbrown::HashMap", reason = "prefer `hashbrown::HashMap`" },
+    { path = "std::collections::HashSet", replacement = "hashbrown::HashSet", reason = "prefer `hashbrown::HashSet`" },
+    { path = "std::sync::Mutex", replacement = "parking_lot::Mutex", reason = "prefer faster, non-poisoning `parking_lot::Mutex`" },
+    { path = "std::sync::RwLock", replacement = "parking_lot::RwLock", reason = "prefer faster, non-poisoning `parking_lot::RwLock`" },
+    { path = "std::sync::Condvar", replacement = "parking_lot::Condvar", reason = "pairs with `parking_lot::MutexGuard`" },
+]
