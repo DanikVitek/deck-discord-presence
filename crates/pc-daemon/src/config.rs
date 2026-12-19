@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write;
 use std::path::{
     Path,
     PathBuf,
@@ -147,7 +148,7 @@ impl PcConfig {
         Ok(config)
     }
 
-    /// Writes the configuration atomically-ish with restricted permissions on Unix.
+    /// Writes the configuration atomically with owner-only permissions on Unix.
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| {
@@ -155,16 +156,7 @@ impl PcConfig {
             })?;
         }
         let serialized = toml::to_string_pretty(self).context("failed to serialize config")?;
-        fs::write(path, serialized)
-            .with_context(|| format!("failed to write config to {}", path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = fs::Permissions::from_mode(0o600);
-            fs::set_permissions(path, perms)
-                .with_context(|| format!("failed to restrict permissions on {}", path.display()))?;
-        }
-        Ok(())
+        write_private_file(path, serialized.as_bytes())
     }
 
     /// Returns the hostname announced to Steam Deck clients.
@@ -180,6 +172,50 @@ impl PcConfig {
             .or_else(read_etc_hostname)
             .unwrap_or_else(|| "PC".to_owned())
     }
+}
+
+fn write_private_file(path: &Path, content: &[u8]) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let nonce = auth::generate_nonce_hex();
+    let tmp_path = parent.join(format!(".{file_name}.{}.tmp", &nonce[..12]));
+
+    let write_res = (|| -> Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&tmp_path)
+            .with_context(|| format!("failed to create temporary config {}", tmp_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| {
+                    format!("failed to restrict permissions on {}", tmp_path.display())
+                })?;
+        }
+        file.write_all(content)
+            .with_context(|| format!("failed to write temporary config {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to sync temporary config {}", tmp_path.display()))?;
+        drop(file);
+        fs::rename(&tmp_path, path)
+            .with_context(|| format!("failed to replace config at {}", path.display()))?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
 }
 
 fn read_etc_hostname() -> Option<String> {

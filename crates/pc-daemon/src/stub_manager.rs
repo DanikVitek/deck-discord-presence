@@ -15,7 +15,10 @@ use anyhow::{
     Result,
     bail,
 };
-use deck_discord_protocol::GameInfo;
+use deck_discord_protocol::{
+    DiscordAppId,
+    GameInfo,
+};
 use tracing::{
     info,
     warn,
@@ -40,7 +43,7 @@ struct ActiveStub {
     stop_root: PathBuf,
     created_manifest: Option<PathBuf>,
     game_name: String,
-    discord_app_id: Option<String>,
+    discord_app_id: Option<DiscordAppId>,
 }
 
 impl StubManager {
@@ -88,11 +91,7 @@ impl StubManager {
     pub fn start_stub(&mut self, matched: &MatchedGame, game: &GameInfo) -> Result<PathBuf> {
         if let Some(active) = self.active.as_mut()
             && active.game_name == matched.name
-            && active.discord_app_id.as_deref()
-                == matched
-                    .discord_app_id
-                    .as_ref()
-                    .map(deck_discord_protocol::DiscordAppId::as_str)
+            && active.discord_app_id == matched.discord_app_id
             && matches!(active.child.try_wait(), Ok(None))
         {
             return Ok(active.exe_path.clone());
@@ -127,9 +126,15 @@ impl StubManager {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
-        let child = cmd.spawn().with_context(|| {
-            format!("failed to spawn stub process at {}", target_path.display())
-        })?;
+        let child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                cleanup_stub_files(&target_path, created_manifest.as_deref(), &stop_root);
+                return Err(err).with_context(|| {
+                    format!("failed to spawn stub process at {}", target_path.display())
+                });
+            }
+        };
 
         info!(
             game = %matched.name,
@@ -145,10 +150,7 @@ impl StubManager {
             stop_root,
             created_manifest,
             game_name: matched.name.clone(),
-            discord_app_id: matched
-                .discord_app_id
-                .as_ref()
-                .map(|id| id.as_str().to_owned()),
+            discord_app_id: matched.discord_app_id.clone(),
         });
         Ok(result_path)
     }
@@ -162,18 +164,11 @@ impl StubManager {
         let _ = active.child.kill();
         let _ = active.child.wait();
 
-        if active.exe_path.exists()
-            && let Err(err) = fs::remove_file(&active.exe_path)
-        {
-            warn!(error = %err, path = %active.exe_path.display(), "failed to remove stub binary");
-        }
-        if let Some(manifest) = active.created_manifest
-            && manifest.exists()
-            && let Err(err) = fs::remove_file(&manifest)
-        {
-            warn!(error = %err, path = %manifest.display(), "failed to remove temporary appmanifest");
-        }
-        prune_empty_parents(&active.exe_path, &active.stop_root);
+        cleanup_stub_files(
+            &active.exe_path,
+            active.created_manifest.as_deref(),
+            &active.stop_root,
+        );
         info!(game = %active.game_name, pid, "stopped Option 2 stub process");
     }
 
@@ -307,6 +302,21 @@ fn place_stub_binary(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+fn cleanup_stub_files(exe_path: &Path, created_manifest: Option<&Path>, stop_root: &Path) {
+    if exe_path.exists()
+        && let Err(err) = fs::remove_file(exe_path)
+    {
+        warn!(error = %err, path = %exe_path.display(), "failed to remove stub binary");
+    }
+    if let Some(manifest) = created_manifest
+        && manifest.exists()
+        && let Err(err) = fs::remove_file(manifest)
+    {
+        warn!(error = %err, path = %manifest.display(), "failed to remove temporary appmanifest");
+    }
+    prune_empty_parents(exe_path, stop_root);
+}
+
 fn prune_empty_parents(file_path: &Path, stop_root: &Path) {
     let mut current = file_path.parent();
     while let Some(dir) = current {
@@ -379,7 +389,14 @@ mod tests {
         assert!(manager.is_running());
 
         let pid = manager.active.as_ref().expect("active").child.id();
-        let cmdline = fs::read(format!("/proc/{pid}/cmdline")).expect("read cmdline");
+        let mut cmdline = Vec::new();
+        for _ in 0..50 {
+            cmdline = fs::read(format!("/proc/{pid}/cmdline")).expect("read cmdline");
+            if !cmdline.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let cmdline_str = String::from_utf8_lossy(&cmdline);
         assert!(cmdline_str.contains("testdir/testgame.exe"));
         assert!(cmdline_str.contains("--mode=stub"));

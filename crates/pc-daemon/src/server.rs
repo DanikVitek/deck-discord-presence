@@ -111,40 +111,39 @@ pub async fn run_tcp_listener(
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "connection handshake and multiplexed select loop are clearest inline"
-)]
-async fn handle_connection(
-    stream: TcpStream,
+async fn authenticate_connection<R, W>(
+    reader: &mut R,
+    writer: &mut W,
     peer: SocketAddr,
-    ctx: Arc<ServerContext>,
-    shutdown: CancellationToken,
-) -> Result<()> {
-    let (mut reader, mut writer) = stream.into_split();
-    let (pc_id, pc_hostname, pc_os, _, pairing_open) = ctx.state.identity_and_pairing();
+    ctx: &ServerContext,
+) -> Result<Option<String>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let id = ctx.state.identity_and_pairing();
     let nonce_hex = auth::generate_nonce_hex();
 
     let hello = ServerMessage::Hello {
         protocol_version: PROTOCOL_VERSION,
-        pc_id,
-        pc_hostname,
-        pc_os,
+        pc_id: id.pc_id,
+        pc_hostname: id.hostname,
+        pc_os: id.os,
         nonce_hex: nonce_hex.clone(),
-        pairing_open,
+        pairing_open: id.pairing_open,
     };
-    write_frame(&mut writer, &Frame::server_message(&hello)?).await?;
+    write_frame(writer, &Frame::server_message(&hello)?).await?;
 
     // Expect PairRequest or AuthResponse within 15 seconds.
-    let first_frame = tokio::time::timeout(Duration::from_secs(15), read_frame(&mut reader))
+    let first_frame = tokio::time::timeout(Duration::from_secs(15), read_frame(reader))
         .await
         .context("handshake timed out")??;
     let Some(Frame::Control(raw)) = first_frame else {
-        return Ok(());
+        return Ok(None);
     };
     let first_msg: ClientMessage = serde_json::from_slice(&raw)?;
 
-    let device_name = match first_msg {
+    match first_msg {
         ClientMessage::PairRequest { pin, device_name } => {
             match ctx.state.verify_pairing_pin(&pin) {
                 Ok(token) => {
@@ -154,9 +153,7 @@ async fn handle_connection(
                         auth_token: Some(token),
                         error: None,
                     };
-                    write_frame(&mut writer, &Frame::server_message(&reply)?).await?;
-                    // Pairing request closes cleanly; Deck reconnects with HMAC auth.
-                    return Ok(());
+                    write_frame(writer, &Frame::server_message(&reply)?).await?;
                 }
                 Err(reason) => {
                     warn!(%peer, device = %device_name, reason, "pairing rejected");
@@ -165,10 +162,11 @@ async fn handle_connection(
                         auth_token: None,
                         error: Some(reason.to_owned()),
                     };
-                    write_frame(&mut writer, &Frame::server_message(&reply)?).await?;
-                    return Ok(());
+                    write_frame(writer, &Frame::server_message(&reply)?).await?;
                 }
             }
+            // Pairing request closes cleanly; Deck reconnects with HMAC auth.
+            Ok(None)
         }
         ClientMessage::AuthResponse {
             device_name,
@@ -183,24 +181,38 @@ async fn handle_connection(
                     ok: false,
                     error: Some("invalid authentication token".to_owned()),
                 };
-                write_frame(&mut writer, &Frame::server_message(&reply)?).await?;
-                return Ok(());
+                write_frame(writer, &Frame::server_message(&reply)?).await?;
+                return Ok(None);
             }
             let reply = ServerMessage::AuthResult {
                 ok: true,
                 error: None,
             };
-            write_frame(&mut writer, &Frame::server_message(&reply)?).await?;
-            device_name
+            write_frame(writer, &Frame::server_message(&reply)?).await?;
+            Ok(Some(device_name))
         }
-        _ => return Ok(()),
+        _ => Ok(None),
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "multiplexed session select loop handling control and IPC frames"
+)]
+async fn handle_connection(
+    stream: TcpStream,
+    peer: SocketAddr,
+    ctx: Arc<ServerContext>,
+    shutdown: CancellationToken,
+) -> Result<()> {
+    let (mut reader, mut writer) = stream.into_split();
+    let Some(device_name) = authenticate_connection(&mut reader, &mut writer, peer, &ctx).await?
+    else {
+        return Ok(());
     };
 
     info!(%peer, device = %device_name, "Steam Deck authenticated");
-    ctx.state.update_snapshot(|s| {
-        s.deck_connected = true;
-        s.deck_name = Some(device_name.clone());
-    });
+    let session_id = ctx.state.begin_session(device_name, shutdown.clone());
 
     let (out_tx, mut out_rx) = mpsc::channel::<Frame>(256);
     let writer_task = tokio::spawn(async move {
@@ -212,10 +224,10 @@ async fn handle_connection(
     });
 
     // Push initial status snapshot right after authentication.
-    let initial_status = ctx.state.snapshot().to_server_status();
-    let _ = out_tx.send(Frame::server_message(&initial_status)?).await;
+    push_status(&ctx, &out_tx).await;
 
     let mut ipc_channels: HashMap<ChannelId, mpsc::Sender<Vec<u8>>> = HashMap::new();
+    let (ipc_closed_tx, mut ipc_closed_rx) = mpsc::channel::<ChannelId>(64);
     let mut last_heartbeat: Option<Instant> = None;
     let mut watchdog = tokio::time::interval(Duration::from_secs(2));
     watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -231,6 +243,9 @@ async fn handle_connection(
                     stop_active_game(&ctx, &out_tx).await;
                     last_heartbeat = None;
                 }
+            },
+            Some(closed_ch) = ipc_closed_rx.recv() => {
+                remove_ipc_channel(&mut ipc_channels, closed_ch, &ctx, &out_tx).await;
             },
             frame_res = read_frame(&mut reader) => {
                 let Ok(Some(frame)) = frame_res else { break };
@@ -249,17 +264,12 @@ async fn handle_connection(
                                 stop_active_game(&ctx, &out_tx).await;
                             },
                             ClientMessage::RefreshDetectableDb => {
-                                if let Ok(new_db) = DetectableDb::fetch_and_save(&ctx.cache_dir).await {
-                                    let count = new_db.len();
-                                    *ctx.db.write() = new_db;
-                                    ctx.state.update_snapshot(|s| {
-                                        s.detectable_db_count = count;
-                                    });
+                                if let Err(err) =
+                                    DetectableDb::refresh_shared(&ctx.cache_dir, &ctx.db, &ctx.state).await
+                                {
+                                    warn!(error = %err, "failed refreshing Discord detectable DB");
                                 }
-                                let status = ctx.state.snapshot().to_server_status();
-                                if let Ok(f) = Frame::server_message(&status) {
-                                    let _ = out_tx.send(f).await;
-                                }
+                                push_status(&ctx, &out_tx).await;
                             },
                             ClientMessage::Ping => {
                                 if let Ok(f) = Frame::server_message(&ServerMessage::Pong) {
@@ -270,8 +280,8 @@ async fn handle_connection(
                         }
                     },
                     Frame::IpcOpen(channel) => {
-                        if ipc_channels.len() >= MAX_IPC_CHANNELS {
-                            warn!(%channel, "max concurrent Discord IPC channels reached");
+                        if ipc_channels.len() >= MAX_IPC_CHANNELS || ipc_channels.contains_key(&channel) {
+                            warn!(%channel, "rejected Discord IPC channel open");
                             let _ = out_tx.send(Frame::IpcClose(channel)).await;
                             continue;
                         }
@@ -279,7 +289,7 @@ async fn handle_connection(
                             channel,
                             ctx.discord_ipc_override.clone(),
                             out_tx.clone(),
-                            Arc::clone(&ctx.state),
+                            ipc_closed_tx.clone(),
                             shutdown.child_token(),
                         ).await {
                             ipc_channels.insert(channel, tx);
@@ -294,19 +304,15 @@ async fn handle_connection(
                     Frame::IpcData { channel, payload } => {
                         if let Some(tx) = ipc_channels.get(&channel) {
                             if tx.send(payload).await.is_err() {
-                                let _ = ipc_channels.remove(&channel);
+                                remove_ipc_channel(&mut ipc_channels, channel, &ctx, &out_tx).await;
+                                let _ = out_tx.send(Frame::IpcClose(channel)).await;
                             }
                         } else {
                             let _ = out_tx.send(Frame::IpcClose(channel)).await;
                         }
                     },
                     Frame::IpcClose(channel) => {
-                        if ipc_channels.remove(&channel).is_some() {
-                            ctx.state.update_snapshot(|s| {
-                                s.ipc_active_channels = u32::try_from(ipc_channels.len()).unwrap_or(u32::MAX);
-                            });
-                            push_status(&ctx, &out_tx).await;
-                        }
+                        remove_ipc_channel(&mut ipc_channels, channel, &ctx, &out_tx).await;
                     },
                 }
             },
@@ -314,20 +320,26 @@ async fn handle_connection(
     }
 
     ipc_channels.clear();
-    ctx.stub_manager.lock().stop_stub();
-    ctx.state.update_snapshot(|s| {
-        s.deck_connected = false;
-        s.deck_name = None;
-        s.deck_game_name = None;
-        s.matched_game = None;
-        s.discord_app_id = None;
-        s.stub_path = None;
-        s.stub_running = false;
-        s.ipc_active_channels = 0;
-    });
+    if ctx.state.end_session(session_id) {
+        ctx.stub_manager.lock().stop_stub();
+    }
     drop(out_tx);
     let _ = writer_task.await;
     Ok(())
+}
+
+async fn remove_ipc_channel(
+    ipc_channels: &mut HashMap<ChannelId, mpsc::Sender<Vec<u8>>>,
+    channel: ChannelId,
+    ctx: &ServerContext,
+    out_tx: &mpsc::Sender<Frame>,
+) {
+    if ipc_channels.remove(&channel).is_some() {
+        ctx.state.update_snapshot(|s| {
+            s.ipc_active_channels = u32::try_from(ipc_channels.len()).unwrap_or(u32::MAX);
+        });
+        push_status(ctx, out_tx).await;
+    }
 }
 
 async fn apply_active_game(ctx: &ServerContext, game: &GameInfo, out_tx: &mpsc::Sender<Frame>) {
@@ -394,7 +406,7 @@ async fn spawn_ipc_bridge(
     channel: ChannelId,
     discord_ipc_override: Option<PathBuf>,
     out_tx: mpsc::Sender<Frame>,
-    state: Arc<DaemonState>,
+    ipc_closed_tx: mpsc::Sender<ChannelId>,
     shutdown: CancellationToken,
 ) -> Option<mpsc::Sender<Vec<u8>>> {
     let ipc = match LocalDiscordIpc::connect(discord_ipc_override.as_deref()).await {
@@ -441,9 +453,7 @@ async fn spawn_ipc_bridge(
             }
         }
         let _ = out_tx.send(Frame::IpcClose(channel)).await;
-        state.update_snapshot(|s| {
-            s.ipc_active_channels = s.ipc_active_channels.saturating_sub(1);
-        });
+        let _ = ipc_closed_tx.send(channel).await;
     });
 
     Some(to_ipc_tx)

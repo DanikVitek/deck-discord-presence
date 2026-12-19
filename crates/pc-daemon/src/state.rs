@@ -16,9 +16,20 @@ use serde::{
     Serialize,
 };
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 /// Maximum consecutive failed PIN attempts before closing a pairing window.
 pub const MAX_PAIRING_ATTEMPTS: u32 = 5;
+
+/// PC daemon identity and current pairing window status for discovery and handshake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonIdentity {
+    pub pc_id: String,
+    pub hostname: String,
+    pub os: OsKind,
+    pub tcp_port: u16,
+    pub pairing_open: bool,
+}
 
 /// Snapshot of daemon state shared with the system tray, control socket, and Deck.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,9 +72,17 @@ struct PairingWindow {
 }
 
 #[derive(Debug)]
+struct ActiveSession {
+    id: u64,
+    shutdown: CancellationToken,
+}
+
+#[derive(Debug)]
 struct InnerState {
     snapshot: StatusSnapshot,
     pairing: Option<PairingWindow>,
+    active_session: Option<ActiveSession>,
+    next_session_id: u64,
     auth_token: String,
     pc_id: String,
     pc_os: OsKind,
@@ -99,6 +118,8 @@ impl DaemonState {
             inner: RwLock::new(InnerState {
                 snapshot,
                 pairing: None,
+                active_session: None,
+                next_session_id: 1,
                 auth_token,
                 pc_id,
                 pc_os: OsKind::current(),
@@ -122,18 +143,78 @@ impl DaemonState {
         inner.snapshot.clone()
     }
 
-    /// Returns `(pc_id, hostname, os, tcp_port, pairing_open)` for discovery/handshake.
+    /// Returns identity and pairing-window status for discovery and handshake.
     #[must_use]
-    pub fn identity_and_pairing(&self) -> (String, String, OsKind, u16, bool) {
+    pub fn identity_and_pairing(&self) -> DaemonIdentity {
         let mut inner = self.inner.write();
         Self::sync_pairing_fields(&mut inner);
-        (
-            inner.pc_id.clone(),
-            inner.snapshot.pc_hostname.clone(),
-            inner.pc_os,
-            inner.tcp_port,
-            inner.pairing.is_some(),
-        )
+        DaemonIdentity {
+            pc_id: inner.pc_id.clone(),
+            hostname: inner.snapshot.pc_hostname.clone(),
+            os: inner.pc_os,
+            tcp_port: inner.tcp_port,
+            pairing_open: inner.pairing.is_some(),
+        }
+    }
+
+    /// Registers a newly authenticated Deck session, cancelling any superseded session.
+    pub fn begin_session(&self, deck_name: String, session_shutdown: CancellationToken) -> u64 {
+        let (session_id, previous, snapshot) = {
+            let mut inner = self.inner.write();
+            let id = inner.next_session_id;
+            inner.next_session_id = inner.next_session_id.wrapping_add(1).max(1);
+            let prev = inner.active_session.replace(ActiveSession {
+                id,
+                shutdown: session_shutdown,
+            });
+            inner.snapshot.deck_connected = true;
+            inner.snapshot.deck_name = Some(deck_name);
+            Self::sync_pairing_fields(&mut inner);
+            (id, prev, inner.snapshot.clone())
+        };
+        if let Some(old) = previous {
+            old.shutdown.cancel();
+        }
+        let _ = self.tx.send(snapshot);
+        session_id
+    }
+
+    /// Clears session state if `session_id` is still the active session.
+    ///
+    /// Returns `true` when the caller owned the active session and should tear down the stub.
+    pub fn end_session(&self, session_id: u64) -> bool {
+        let snapshot = {
+            let mut inner = self.inner.write();
+            if inner.active_session.as_ref().map(|s| s.id) != Some(session_id) {
+                return false;
+            }
+            inner.active_session = None;
+            inner.snapshot.deck_connected = false;
+            inner.snapshot.deck_name = None;
+            inner.snapshot.deck_game_name = None;
+            inner.snapshot.matched_game = None;
+            inner.snapshot.discord_app_id = None;
+            inner.snapshot.stub_path = None;
+            inner.snapshot.stub_running = false;
+            inner.snapshot.ipc_active_channels = 0;
+            Self::sync_pairing_fields(&mut inner);
+            inner.snapshot.clone()
+        };
+        let _ = self.tx.send(snapshot);
+        true
+    }
+
+    /// Refreshes pairing countdown fields and notifies subscribers when active or just expired.
+    pub fn refresh_pairing_countdown(&self) {
+        let maybe_snapshot = {
+            let mut inner = self.inner.write();
+            let had_pairing = inner.pairing.is_some() || inner.snapshot.pairing_pin.is_some();
+            Self::sync_pairing_fields(&mut inner);
+            had_pairing.then(|| inner.snapshot.clone())
+        };
+        if let Some(snapshot) = maybe_snapshot {
+            let _ = self.tx.send(snapshot);
+        }
     }
 
     /// Returns the currently configured shared auth token.
@@ -243,5 +324,56 @@ mod tests {
         let pin2 = state.open_pairing_window(Duration::from_secs(60));
         assert_eq!(state.verify_pairing_pin(&pin2), Ok("tok".to_owned()));
         assert!(state.snapshot().pairing_pin.is_none());
+    }
+
+    #[test]
+    fn refresh_pairing_countdown_broadcasts_expiry() {
+        let state = DaemonState::new(
+            "pc-1".to_owned(),
+            "host".to_owned(),
+            48721,
+            "tok".to_owned(),
+            10,
+            false,
+        );
+        let mut rx = state.subscribe();
+        let _ = state.open_pairing_window(Duration::from_millis(40));
+        assert!(rx.borrow_and_update().pairing_pin.is_some());
+
+        std::thread::sleep(Duration::from_millis(60));
+        state.refresh_pairing_countdown();
+        assert!(rx.has_changed().expect("watch open"));
+        let expired = rx.borrow_and_update().clone();
+        assert!(expired.pairing_pin.is_none());
+        assert_eq!(expired.pairing_secs_left, 0);
+    }
+
+    #[test]
+    fn begin_session_supersedes_old_without_clobbering_new() {
+        let state = DaemonState::new(
+            "pc-1".to_owned(),
+            "host".to_owned(),
+            48721,
+            "tok".to_owned(),
+            10,
+            false,
+        );
+        let tok1 = CancellationToken::new();
+        let tok2 = CancellationToken::new();
+        let id1 = state.begin_session("Deck A".to_owned(), tok1.clone());
+        let id2 = state.begin_session("Deck B".to_owned(), tok2.clone());
+
+        assert!(tok1.is_cancelled());
+        assert!(!tok2.is_cancelled());
+        assert!(!state.end_session(id1));
+
+        let snap = state.snapshot();
+        assert!(snap.deck_connected);
+        assert_eq!(snap.deck_name.as_deref(), Some("Deck B"));
+
+        assert!(state.end_session(id2));
+        let snap_after = state.snapshot();
+        assert!(!snap_after.deck_connected);
+        assert!(snap_after.deck_name.is_none());
     }
 }

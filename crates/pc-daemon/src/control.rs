@@ -27,6 +27,11 @@ use crate::state::{
     StatusSnapshot,
 };
 
+#[cfg(unix)]
+const CONTROL_SOCK_NAME: &str = "pc-control.sock";
+#[cfg(windows)]
+const CONTROL_PORT_FILE: &str = "pc-control.port";
+
 /// Local CLI → running daemon control commands.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -85,7 +90,7 @@ pub async fn run_control_server(
 pub async fn send_command(runtime_dir: &Path, cmd: &ControlCommand) -> Result<ControlReply> {
     #[cfg(unix)]
     {
-        let sock_path = runtime_dir.join("pc-control.sock");
+        let sock_path = runtime_dir.join(CONTROL_SOCK_NAME);
         let stream = tokio::net::UnixStream::connect(&sock_path)
             .await
             .with_context(|| {
@@ -98,13 +103,13 @@ pub async fn send_command(runtime_dir: &Path, cmd: &ControlCommand) -> Result<Co
     }
     #[cfg(windows)]
     {
-        let port_path = runtime_dir.join("pc-control.port");
+        let port_path = runtime_dir.join(CONTROL_PORT_FILE);
         let port_str = std::fs::read_to_string(&port_path)
             .with_context(|| "no running deck-discord-pc daemon found")?;
         let port: u16 = port_str
             .trim()
             .parse()
-            .context("invalid pc-control.port file")?;
+            .with_context(|| format!("invalid {CONTROL_PORT_FILE} file"))?;
         let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .context("failed connecting to running deck-discord-pc control port")?;
@@ -211,7 +216,7 @@ async fn run_unix_control_server(
     use std::os::unix::fs::PermissionsExt;
 
     std::fs::create_dir_all(runtime_dir)?;
-    let sock_path = runtime_dir.join("pc-control.sock");
+    let sock_path = runtime_dir.join(CONTROL_SOCK_NAME);
     if sock_path.exists() {
         let _ = std::fs::remove_file(&sock_path);
     }
@@ -253,7 +258,7 @@ async fn run_windows_control_server(
     std::fs::create_dir_all(runtime_dir)?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
-    let port_path = runtime_dir.join("pc-control.port");
+    let port_path = runtime_dir.join(CONTROL_PORT_FILE);
     std::fs::write(&port_path, port.to_string())?;
     debug!(port, "PC local control endpoint listening");
 

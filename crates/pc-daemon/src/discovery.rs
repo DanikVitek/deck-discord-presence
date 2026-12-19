@@ -51,16 +51,15 @@ pub async fn run_discovery_responder(
                 };
                 match DiscoverPacket::decode(&buf[..len]) {
                     Ok(DiscoverPacket::Probe { .. }) => {
-                        let (pc_id, hostname, os, tcp_port, pairing_open) =
-                            state.identity_and_pairing();
+                        let id = state.identity_and_pairing();
                         let reply = DiscoverPacket::Announce {
                             magic: DISCOVERY_MAGIC.to_owned(),
-                            pc_id,
-                            hostname,
-                            os,
-                            tcp_port,
+                            pc_id: id.pc_id,
+                            hostname: id.hostname,
+                            os: id.os,
+                            tcp_port: id.tcp_port,
                             protocol_version: deck_discord_protocol::PROTOCOL_VERSION,
-                            pairing_open,
+                            pairing_open: id.pairing_open,
                         };
                         if let Ok(encoded) = reply.encode()
                             && let Err(err) = socket.send_to(&encoded, peer).await

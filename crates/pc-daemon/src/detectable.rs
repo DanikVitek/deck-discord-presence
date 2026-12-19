@@ -238,6 +238,19 @@ impl DetectableDb {
         Ok(db)
     }
 
+    /// Downloads a fresh detectable DB, swaps it into `db`, and updates daemon status.
+    pub async fn refresh_shared(
+        cache_dir: &Path,
+        db: &parking_lot::RwLock<Self>,
+        state: &crate::state::DaemonState,
+    ) -> Result<usize> {
+        let new_db = Self::fetch_and_save(cache_dir).await?;
+        let count = new_db.len();
+        *db.write() = new_db;
+        state.update_snapshot(|s| s.detectable_db_count = count);
+        Ok(count)
+    }
+
     /// Resolves a Steam Deck [`GameInfo`] into a [`MatchedGame`] suitable for stub spawning.
     #[must_use]
     pub fn resolve_game(
@@ -339,10 +352,10 @@ fn select_executable(
     executables: &[DetectableExecutable],
     pc_os: OsKind,
 ) -> Option<&DetectableExecutable> {
-    let preferred_os = match pc_os {
-        OsKind::Windows => ["win32", "win32"],
-        OsKind::Linux | OsKind::Other => ["linux", "win32"],
-        OsKind::MacOs => ["darwin", "win32"],
+    let preferred_os: &[&str] = match pc_os {
+        OsKind::Windows => &["win32"],
+        OsKind::Linux | OsKind::Other => &["linux", "win32"],
+        OsKind::MacOs => &["darwin", "win32"],
     };
 
     for os in preferred_os {

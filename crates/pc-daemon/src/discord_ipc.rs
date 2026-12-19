@@ -74,18 +74,18 @@ async fn connect_unix(override_path: Option<&Path>) -> Result<LocalDiscordIpc> {
         bases.push(std::path::PathBuf::from("/tmp"));
 
         for base in &bases {
-            for idx in 0..10 {
-                candidates.push(base.join(format!("discord-ipc-{idx}")));
-            }
-            for idx in 0..10 {
-                candidates.push(
-                    base.join("app")
-                        .join("com.discordapp.Discord")
-                        .join(format!("discord-ipc-{idx}")),
-                );
-            }
-            for idx in 0..10 {
-                candidates.push(base.join("snap.discord").join(format!("discord-ipc-{idx}")));
+            for subdir in [
+                None,
+                Some("app/com.discordapp.Discord"),
+                Some("snap.discord"),
+            ] {
+                let dir = match subdir {
+                    Some(rel) => base.join(rel),
+                    None => base.clone(),
+                };
+                for idx in 0..10 {
+                    candidates.push(dir.join(format!("discord-ipc-{idx}")));
+                }
             }
         }
     }

@@ -185,8 +185,12 @@ async fn main() -> Result<()> {
         },
         Commands::Status => {
             let reply = send_command(&runtime_dir, &ControlCommand::Status).await?;
-            if let ControlReply::Status { snapshot } = reply {
-                println!("{}", serde_json::to_string_pretty(&snapshot)?);
+            match reply {
+                ControlReply::Status { snapshot } => {
+                    println!("{}", serde_json::to_string_pretty(&snapshot)?);
+                }
+                ControlReply::Error { message } => anyhow::bail!("{message}"),
+                _ => anyhow::bail!("unexpected daemon reply"),
             }
             Ok(())
         }
@@ -246,7 +250,7 @@ async fn run_daemon(
     let stubs_root = data_dir.join("stubs");
     let db = DetectableDb::load_or_fetch(&data_dir, config.detectable_db_ttl_hours).await?;
     let initial_db_count = db.len();
-    let autostart_enabled = autostart::is_enabled(AutostartMode::Systemd);
+    let autostart_enabled = autostart::is_any_enabled();
 
     let state = DaemonState::new(
         config.pc_id.clone(),
@@ -348,9 +352,7 @@ async fn run_daemon(
                 break;
             },
             _ = pairing_tick.tick() => {
-                if state.snapshot().pairing_pin.is_some() {
-                    state.update_snapshot(|_| {});
-                }
+                state.refresh_pairing_countdown();
             },
             Some(action) = tray_rx.recv() => {
                 match action {
@@ -360,12 +362,14 @@ async fn run_daemon(
                         send_pin_notification(&pin, 5);
                     },
                     TrayAction::RefreshDb => {
-                        refresh_db_into(&data_dir, &db, &state).await;
+                        if let Err(err) = DetectableDb::refresh_shared(&data_dir, &db, &state).await {
+                            warn!(error = %err, "failed refreshing Discord detectable DB");
+                        }
                     },
                     TrayAction::ToggleAutostart => {
-                        let current = autostart::is_enabled(AutostartMode::Systemd);
+                        let current = autostart::is_any_enabled();
                         let res = if current {
-                            autostart::disable(AutostartMode::Systemd)
+                            autostart::disable_all()
                         } else {
                             autostart::enable(AutostartMode::Systemd)
                         };
@@ -387,12 +391,7 @@ async fn run_daemon(
             Some(ctrl) = ctrl_rx.recv() => {
                 match ctrl {
                     ControlAction::RefreshDb { reply } => {
-                        let res = DetectableDb::fetch_and_save(&data_dir).await.map(|new_db| {
-                            let count = new_db.len();
-                            *db.write() = new_db;
-                            state.update_snapshot(|s| s.detectable_db_count = count);
-                            count
-                        });
+                        let res = DetectableDb::refresh_shared(&data_dir, &db, &state).await;
                         let _ = reply.send(res);
                     },
                     ControlAction::PairingOpened { pin, minutes } => {
@@ -412,21 +411,4 @@ async fn run_daemon(
         let _ = task.await;
     }
     Ok(())
-}
-
-async fn refresh_db_into(
-    data_dir: &Path,
-    db: &Arc<RwLock<DetectableDb>>,
-    state: &Arc<DaemonState>,
-) {
-    match DetectableDb::fetch_and_save(data_dir).await {
-        Ok(new_db) => {
-            let count = new_db.len();
-            *db.write() = new_db;
-            state.update_snapshot(|s| s.detectable_db_count = count);
-        }
-        Err(err) => {
-            warn!(error = %err, "failed refreshing Discord detectable DB");
-        }
-    }
 }
