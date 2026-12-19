@@ -2,18 +2,18 @@ import asyncio
 import json
 import os
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
-import decky
+import decky  # pyright: ignore[reportMissingModuleSource]
 
 
 class Plugin:
     """Thin asyncio supervisor bridging Decky 4.0 RPC calls to the Rust daemon."""
 
     def __init__(self) -> None:
-        self._proc: Optional[asyncio.subprocess.Process] = None
-        self._reader_task: Optional[asyncio.Task[None]] = None
-        self._stderr_task: Optional[asyncio.Task[None]] = None
+        self._proc: asyncio.subprocess.Process | None = None
+        self._reader_task: asyncio.Task[None] | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._next_id: int = 1
         self._write_lock = asyncio.Lock()
@@ -36,14 +36,14 @@ class Plugin:
         await self._stop_daemon()
         binary = self._binary_path()
         if not binary.is_file():
-            decky.logger.error(f"Rust backend binary missing: {binary}")
+            decky.logger.error("Rust backend binary missing: %s", binary)
             return
 
         if not os.access(binary, os.X_OK):
             try:
                 os.chmod(binary, 0o755)
             except OSError as exc:
-                decky.logger.warning(f"Failed to chmod {binary}: {exc}")
+                decky.logger.warning("Failed to chmod %s: %s", binary, exc)
 
         args = [
             str(binary),
@@ -54,15 +54,22 @@ class Plugin:
             "--log-dir",
             decky.DECKY_PLUGIN_LOG_DIR,
         ]
-        self._proc = await asyncio.create_subprocess_exec(
+        proc = await asyncio.create_subprocess_exec(
             *args,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        self._reader_task = asyncio.create_task(self._read_stdout())
-        self._stderr_task = asyncio.create_task(self._read_stderr())
-        decky.logger.info(f"Spawned deck-discord-deck (pid={self._proc.pid})")
+        if proc.stdout is None or proc.stderr is None:
+            proc.terminate()
+            await proc.wait()
+            decky.logger.error("Failed to attach stdio pipes to %s", binary)
+            return
+
+        self._proc = proc
+        self._reader_task = asyncio.create_task(self._read_stdout(proc.stdout))
+        self._stderr_task = asyncio.create_task(self._read_stderr(proc.stderr))
+        decky.logger.info("Spawned deck-discord-deck (pid=%s)", proc.pid)
 
     async def _stop_daemon(self) -> None:
         proc = self._proc
@@ -70,13 +77,19 @@ class Plugin:
 
         if proc is not None and proc.returncode is None:
             try:
-                await self._send_raw({"id": 0, "method": "shutdown", "params": {}})
+                if proc.stdin is not None:
+                    encoded = (
+                        json.dumps({"id": 0, "method": "shutdown", "params": {}}) + "\n"
+                    ).encode("utf-8")
+                    async with self._write_lock:
+                        proc.stdin.write(encoded)
+                        await proc.stdin.drain()
                 await asyncio.wait_for(proc.wait(), timeout=3.0)
-            except (asyncio.TimeoutError, BrokenPipeError, OSError):
+            except (TimeoutError, BrokenPipeError, OSError):
                 proc.terminate()
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=2.0)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     proc.kill()
                     await proc.wait()
 
@@ -91,11 +104,10 @@ class Plugin:
                 fut.set_exception(RuntimeError("daemon stopped"))
         self._pending.clear()
 
-    async def _read_stdout(self) -> None:
-        assert self._proc is not None and self._proc.stdout is not None
+    async def _read_stdout(self, stdout: asyncio.StreamReader) -> None:
         try:
             while True:
-                line = await self._proc.stdout.readline()
+                line = await stdout.readline()
                 if not line:
                     break
                 text = line.decode("utf-8", errors="replace").strip()
@@ -104,13 +116,18 @@ class Plugin:
                 try:
                     msg = json.loads(text)
                 except json.JSONDecodeError as exc:
-                    decky.logger.warning(f"Malformed NDJSON from daemon: {exc}")
+                    decky.logger.warning("Malformed NDJSON from daemon: %s", exc)
+                    continue
+
+                if not isinstance(msg, dict):
+                    decky.logger.warning("Unexpected non-object NDJSON message: %r", msg)
                     continue
 
                 if "event" in msg:
                     event_name = msg["event"]
                     payload = msg.get("payload")
-                    await decky.emit(event_name, payload)
+                    if isinstance(event_name, str):
+                        await decky.emit(event_name, payload)
                 elif "id" in msg:
                     req_id = int(msg["id"])
                     fut = self._pending.pop(req_id, None)
@@ -122,18 +139,17 @@ class Plugin:
         except asyncio.CancelledError:
             pass
         except Exception as exc:
-            decky.logger.error(f"stdout reader failed: {exc}")
+            decky.logger.error("stdout reader failed: %s", exc)
 
-    async def _read_stderr(self) -> None:
-        assert self._proc is not None and self._proc.stderr is not None
+    async def _read_stderr(self, stderr: asyncio.StreamReader) -> None:
         try:
             while True:
-                line = await self._proc.stderr.readline()
+                line = await stderr.readline()
                 if not line:
                     break
                 text = line.decode("utf-8", errors="replace").rstrip()
                 if text:
-                    decky.logger.info(f"[deck-daemon] {text}")
+                    decky.logger.info("[deck-daemon] %s", text)
         except asyncio.CancelledError:
             pass
 
@@ -145,7 +161,7 @@ class Plugin:
             self._proc.stdin.write(encoded)
             await self._proc.stdin.drain()
 
-    async def _rpc(self, method: str, params: Optional[dict[str, Any]] = None) -> Any:
+    async def _rpc(self, method: str, params: dict[str, Any] | None = None) -> Any:
         if self._proc is None or self._proc.returncode is not None:
             await self._start_daemon()
         if self._proc is None or self._proc.returncode is not None:
@@ -175,9 +191,7 @@ class Plugin:
         return await self._rpc("pair_pc", {"host": host, "port": int(port), "pin": pin})
 
     async def connect_manual(self, host: str, port: int, token: str) -> dict[str, Any]:
-        return await self._rpc(
-            "connect_manual", {"host": host, "port": int(port), "token": token}
-        )
+        return await self._rpc("connect_manual", {"host": host, "port": int(port), "token": token})
 
     async def unpair_pc(self) -> dict[str, Any]:
         return await self._rpc("unpair_pc")
