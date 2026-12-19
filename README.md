@@ -102,15 +102,20 @@ install -Dm755 target/release/deck-discord-stub ~/.local/bin/deck-discord-stub
 
 Ensure `~/.local/bin` is in your `PATH`.
 
-### 2. Open LAN firewall ports (Fedora `firewalld`)
+### 2. Open LAN firewall ports (if blocked by your firewall)
+
+**Fedora Workstation** uses the `FedoraWorkstation` zone by default, which already allows unprivileged ports `1025–65535` (TCP and UDP) — no manual rule is needed.
+
+You only need to open these ports on stricter firewall setups (such as `firewalld`'s `public` zone, Fedora Server, or `ufw` with default-deny incoming):
 
 ```bash
+# Example for firewalld:
 sudo firewall-cmd --permanent --add-port=48720/udp
 sudo firewall-cmd --permanent --add-port=48721/tcp
 sudo firewall-cmd --reload
 ```
 
-- **UDP `48720`**: LAN auto-discovery probes/announcements
+- **UDP `48720`**: LAN auto-discovery probes/announcements *(optional if using manual IP setup)*
 - **TCP `48721`**: Authenticated relay control + multiplexed `discord-ipc-0` tunnel
 
 ### 3. Discord package caveat on Linux
@@ -162,9 +167,11 @@ deck-discord-pc pair
 
 Copy both `deck-discord-pc.exe` and `deck-discord-stub.exe` into a permanent folder (e.g., `%LOCALAPPDATA%\Programs\deck-discord-presence\`).
 
-### 2. Allow LAN ports in Windows Defender Firewall
+### 2. Allow LAN access in Windows Defender Firewall
 
-Run in an elevated PowerShell:
+On first launch, Windows automatically prompts you to allow `deck-discord-pc.exe` through the firewall — click **Allow** on **Private networks** and you're done.
+
+Only if you run headless or previously dismissed the prompt, add the rules manually in an elevated PowerShell:
 
 ```powershell
 New-NetFirewallRule -DisplayName "Deck Discord Relay Discovery (UDP 48720)" -Direction Inbound -Protocol UDP -LocalPort 48720 -Action Allow
