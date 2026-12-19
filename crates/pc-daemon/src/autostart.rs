@@ -1,0 +1,86 @@
+use anyhow::{
+    Context,
+    Result,
+    anyhow,
+};
+use auto_launch::AutoLaunchBuilder;
+use clap::ValueEnum;
+
+const APP_NAME: &str = "deck-discord-pc";
+
+/// Linux login auto-start mechanism.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum AutostartMode {
+    /// Generates and enables a `systemd --user` service.
+    #[default]
+    Systemd,
+    /// Creates an XDG `~/.config/autostart/*.desktop` entry.
+    Xdg,
+}
+
+fn build_launcher(mode: AutostartMode) -> Result<auto_launch::AutoLaunch> {
+    let exe = std::env::current_exe().context("failed to determine current executable path")?;
+    let exe_str = exe
+        .to_str()
+        .context("executable path contains invalid UTF-8")?;
+
+    let mut builder = AutoLaunchBuilder::new();
+    builder
+        .set_app_name(APP_NAME)
+        .set_app_path(exe_str)
+        .set_args(&["run"]);
+
+    #[cfg(target_os = "linux")]
+    {
+        let linux_mode = match mode {
+            AutostartMode::Systemd => auto_launch::LinuxLaunchMode::Systemd,
+            AutostartMode::Xdg => auto_launch::LinuxLaunchMode::XdgAutostart,
+        };
+        builder.set_linux_launch_mode(linux_mode);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = mode;
+
+    builder
+        .build()
+        .map_err(|err| anyhow!("failed to build auto-launch handle: {err}"))
+}
+
+/// Enables OS login auto-start for `deck-discord-pc run`.
+pub fn enable(mode: AutostartMode) -> Result<()> {
+    let launcher = build_launcher(mode)?;
+    launcher
+        .enable()
+        .map_err(|err| anyhow!("failed to enable auto-start: {err}"))
+}
+
+/// Disables OS login auto-start.
+pub fn disable(mode: AutostartMode) -> Result<()> {
+    let launcher = build_launcher(mode)?;
+    launcher
+        .disable()
+        .map_err(|err| anyhow!("failed to disable auto-start: {err}"))
+}
+
+/// Returns whether OS login auto-start is currently enabled.
+#[must_use]
+pub fn is_enabled(mode: AutostartMode) -> bool {
+    if let Ok(launcher) = build_launcher(mode)
+        && launcher.is_enabled().unwrap_or(false)
+    {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let other = match mode {
+            AutostartMode::Systemd => AutostartMode::Xdg,
+            AutostartMode::Xdg => AutostartMode::Systemd,
+        };
+        if let Ok(launcher) = build_launcher(other)
+            && launcher.is_enabled().unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}

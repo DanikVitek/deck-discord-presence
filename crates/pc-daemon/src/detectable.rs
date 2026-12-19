@@ -1,0 +1,519 @@
+use std::fs;
+use std::path::Path;
+use std::time::{
+    Duration,
+    SystemTime,
+    UNIX_EPOCH,
+};
+
+use anyhow::{
+    Context,
+    Result,
+};
+use deck_discord_protocol::{
+    DiscordAppId,
+    GameInfo,
+    OsKind,
+    SteamAppId,
+};
+use hashbrown::HashMap;
+use serde::{
+    Deserialize,
+    Serialize,
+};
+use tracing::{
+    info,
+    warn,
+};
+
+use crate::config::CustomGameMapping;
+
+/// Official Discord detectable applications database endpoint.
+pub const DETECTABLE_API_URL: &str = "https://discord.com/api/v9/applications/detectable";
+
+/// Raw application entry from Discord's detectable DB.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DetectableApp {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub executables: Vec<DetectableExecutable>,
+    #[serde(default)]
+    pub third_party_skus: Vec<ThirdPartySku>,
+}
+
+/// Raw executable rule inside a [`DetectableApp`].
+#[derive(Debug, Clone, Deserialize)]
+pub struct DetectableExecutable {
+    pub name: String,
+    pub os: String,
+    #[serde(default)]
+    pub is_launcher: bool,
+    #[serde(default)]
+    pub arguments: Option<String>,
+}
+
+/// Third-party distributor SKU mapping (used to match Steam AppIDs directly).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ThirdPartySku {
+    pub distributor: String,
+    pub id: Option<String>,
+}
+
+/// Resolved Discord game match used by [`crate::StubManager`] and status reporting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchedGame {
+    pub discord_app_id: Option<DiscordAppId>,
+    pub name: String,
+    pub relative_exe_path: String,
+    pub arguments: Option<String>,
+    pub match_source: MatchSource,
+}
+
+/// Explains how a running Deck game was resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchSource {
+    CustomMapping,
+    SteamAppId,
+    ExecutableSuffix,
+    ExecutableBasename,
+    TitleOrAlias,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CacheMeta {
+    fetched_at_unix_secs: u64,
+}
+
+/// Indexed in-memory view of Discord's detectable games database.
+#[derive(Debug, Clone, Default)]
+pub struct DetectableDb {
+    apps: Vec<DetectableApp>,
+    by_steam_app_id: HashMap<SteamAppId, usize>,
+    by_exe_suffix: HashMap<String, usize>,
+    by_exe_basename: HashMap<String, usize>,
+    by_normalized_name: HashMap<String, usize>,
+}
+
+impl DetectableDb {
+    /// Returns the number of indexed Discord application entries.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.apps.len()
+    }
+
+    /// Returns `true` if no detectable entries are loaded.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.apps.is_empty()
+    }
+
+    /// Builds search indices from raw detectable application entries.
+    #[must_use]
+    pub fn from_apps(apps: Vec<DetectableApp>) -> Self {
+        let mut by_steam_app_id = HashMap::new();
+        let mut by_exe_suffix = HashMap::new();
+        let mut by_exe_basename = HashMap::new();
+        let mut by_normalized_name = HashMap::new();
+
+        for (idx, app) in apps.iter().enumerate() {
+            for sku in &app.third_party_skus {
+                if sku.distributor.eq_ignore_ascii_case("steam")
+                    && let Some(raw_id) = sku.id.as_deref()
+                    && let Ok(parsed) = raw_id.trim().parse::<u32>()
+                {
+                    let _ = by_steam_app_id.entry(SteamAppId(parsed)).or_insert(idx);
+                }
+            }
+
+            let norm_name = normalize_title(&app.name);
+            if !norm_name.is_empty() {
+                let _ = by_normalized_name.entry(norm_name).or_insert(idx);
+            }
+            for alias in &app.aliases {
+                let norm_alias = normalize_title(alias);
+                if !norm_alias.is_empty() {
+                    let _ = by_normalized_name.entry(norm_alias).or_insert(idx);
+                }
+            }
+
+            for exe in &app.executables {
+                let norm_path = normalize_exe_path(&exe.name);
+                if !norm_path.is_empty() {
+                    let _ = by_exe_suffix.entry(norm_path.clone()).or_insert(idx);
+                    if let Some(base) = exe_basename(&norm_path) {
+                        let _ = by_exe_basename.entry(base.to_owned()).or_insert(idx);
+                    }
+                }
+            }
+        }
+
+        Self {
+            apps,
+            by_steam_app_id,
+            by_exe_suffix,
+            by_exe_basename,
+            by_normalized_name,
+        }
+    }
+
+    /// Parses raw JSON bytes from Discord's detectable DB endpoint.
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
+        let apps: Vec<DetectableApp> =
+            serde_json::from_slice(bytes).context("failed to parse Discord detectable DB JSON")?;
+        Ok(Self::from_apps(apps))
+    }
+
+    /// Loads the cached DB from disk if fresh, otherwise refreshes from Discord's API
+    /// (falling back to any stale disk cache if offline).
+    pub async fn load_or_fetch(cache_dir: &Path, ttl_hours: u64) -> Result<Self> {
+        let db_path = cache_dir.join("detectable.json");
+        let meta_path = cache_dir.join("detectable.meta.json");
+
+        if db_path.exists() && is_cache_fresh(&meta_path, ttl_hours) {
+            match fs::read(&db_path).and_then(|bytes| {
+                Self::from_json_bytes(&bytes).map_err(std::io::Error::other)
+            }) {
+                Ok(db) => {
+                    info!(count = db.len(), path = %db_path.display(), "loaded cached Discord detectable DB");
+                    return Ok(db);
+                },
+                Err(err) => {
+                    warn!(error = %err, "failed to load cached detectable DB; refetching");
+                },
+            }
+        }
+
+        match Self::fetch_and_save(cache_dir).await {
+            Ok(db) => Ok(db),
+            Err(fetch_err) => {
+                if db_path.exists() {
+                    warn!(
+                        error = %fetch_err,
+                        "failed to refresh Discord detectable DB; falling back to stale cache"
+                    );
+                    let bytes = fs::read(&db_path)?;
+                    Self::from_json_bytes(&bytes)
+                } else {
+                    warn!(
+                        error = %fetch_err,
+                        "failed to fetch Discord detectable DB and no cache exists; continuing with empty DB"
+                    );
+                    Ok(Self::default())
+                }
+            },
+        }
+    }
+
+    /// Forces a fresh download of Discord's detectable DB and persists it to `cache_dir`.
+    pub async fn fetch_and_save(cache_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(cache_dir)?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .context("failed to construct HTTP client")?;
+        let response = client
+            .get(DETECTABLE_API_URL)
+            .send()
+            .await
+            .context("request to Discord detectable DB failed")?
+            .error_for_status()
+            .context("Discord detectable DB returned error status")?;
+        let bytes = response
+            .bytes()
+            .await
+            .context("failed reading detectable DB response body")?;
+
+        let db = Self::from_json_bytes(&bytes)?;
+        let db_path = cache_dir.join("detectable.json");
+        let meta_path = cache_dir.join("detectable.meta.json");
+        fs::write(&db_path, &bytes)?;
+        let meta = CacheMeta {
+            fetched_at_unix_secs: now_unix_secs(),
+        };
+        fs::write(&meta_path, serde_json::to_vec(&meta)?)?;
+        info!(count = db.len(), path = %db_path.display(), "refreshed Discord detectable DB");
+        Ok(db)
+    }
+
+    /// Resolves a Steam Deck [`GameInfo`] into a [`MatchedGame`] suitable for stub spawning.
+    #[must_use]
+    pub fn resolve_game(
+        &self,
+        game: &GameInfo,
+        pc_os: OsKind,
+        custom_mappings: &HashMap<String, CustomGameMapping>,
+    ) -> Option<MatchedGame> {
+        if let Some(mapped) = find_custom_mapping(game, custom_mappings) {
+            return Some(MatchedGame {
+                discord_app_id: mapped.discord_app_id.clone().map(DiscordAppId),
+                name: mapped.display_name.clone(),
+                relative_exe_path: normalize_exe_path(&mapped.executable_path),
+                arguments: mapped.arguments.clone(),
+                match_source: MatchSource::CustomMapping,
+            });
+        }
+
+        // 1. Exact Steam AppID SKU match
+        if let Some(app_id) = game.app_id
+            && let Some(&idx) = self.by_steam_app_id.get(&app_id)
+            && let Some(matched) = self.build_match(idx, pc_os, MatchSource::SteamAppId)
+        {
+            return Some(matched);
+        }
+
+        // 2. Executable suffix match (e.g., `game/eldenring.exe`)
+        let norm_exe_path = normalize_exe_path(&game.exe_path);
+        for suffix in candidate_suffixes(&norm_exe_path) {
+            if let Some(&idx) = self.by_exe_suffix.get(suffix)
+                && let Some(matched) = self.build_match(idx, pc_os, MatchSource::ExecutableSuffix)
+            {
+                return Some(matched);
+            }
+        }
+
+        // 3. Executable basename match (e.g., `eldenring.exe`)
+        let norm_base = normalize_exe_path(&game.exe_name);
+        if let Some(&idx) = self.by_exe_basename.get(&norm_base)
+            && let Some(matched) = self.build_match(idx, pc_os, MatchSource::ExecutableBasename)
+        {
+            return Some(matched);
+        }
+
+        // 4. Normalized game title / alias match
+        let norm_title = normalize_title(&game.name);
+        if let Some(&idx) = self.by_normalized_name.get(&norm_title)
+            && let Some(matched) = self.build_match(idx, pc_os, MatchSource::TitleOrAlias)
+        {
+            return Some(matched);
+        }
+
+        None
+    }
+
+    fn build_match(
+        &self,
+        idx: usize,
+        pc_os: OsKind,
+        match_source: MatchSource,
+    ) -> Option<MatchedGame> {
+        let app = self.apps.get(idx)?;
+        let exe = select_executable(&app.executables, pc_os)?;
+        Some(MatchedGame {
+            discord_app_id: Some(DiscordAppId(app.id.clone())),
+            name: app.name.clone(),
+            relative_exe_path: normalize_exe_path(&exe.name),
+            arguments: exe.arguments.clone(),
+            match_source,
+        })
+    }
+}
+
+fn find_custom_mapping<'a>(
+    game: &GameInfo,
+    custom_mappings: &'a HashMap<String, CustomGameMapping>,
+) -> Option<&'a CustomGameMapping> {
+    if let Some(app_id) = game.app_id {
+        let key = app_id.to_string();
+        if let Some(mapping) = custom_mappings.get(&key) {
+            return Some(mapping);
+        }
+    }
+    if let Some(mapping) = custom_mappings.get(&game.exe_name) {
+        return Some(mapping);
+    }
+    if let Some(mapping) = custom_mappings.get(&game.exe_name.to_ascii_lowercase()) {
+        return Some(mapping);
+    }
+    custom_mappings.get(&game.name)
+}
+
+/// Selects the best executable rule for `pc_os`.
+///
+/// On Linux, native `os == "linux"` entries are preferred first; if none exist
+/// (as is common for Proton/Windows-only games), we fall back to `os == "win32"`
+/// so the Linux ELF stub spawns at the `.exe` subpath.
+fn select_executable(
+    executables: &[DetectableExecutable],
+    pc_os: OsKind,
+) -> Option<&DetectableExecutable> {
+    let preferred_os = match pc_os {
+        OsKind::Windows => ["win32", "win32"],
+        OsKind::Linux => ["linux", "win32"],
+        OsKind::MacOs => ["darwin", "win32"],
+        OsKind::Other => ["linux", "win32"],
+    };
+
+    for os in preferred_os {
+        if let Some(exe) = executables
+            .iter()
+            .find(|e| e.os.eq_ignore_ascii_case(os) && !e.is_launcher)
+        {
+            return Some(exe);
+        }
+    }
+    for os in preferred_os {
+        if let Some(exe) = executables.iter().find(|e| e.os.eq_ignore_ascii_case(os)) {
+            return Some(exe);
+        }
+    }
+    None
+}
+
+fn normalize_exe_path(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    let stripped = replaced.trim_start_matches('/').trim_start_matches('>');
+    stripped.to_ascii_lowercase()
+}
+
+fn normalize_title(raw: &str) -> String {
+    raw.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn exe_basename(normalized_path: &str) -> Option<&str> {
+    normalized_path.rsplit('/').next().filter(|s| !s.is_empty())
+}
+
+fn candidate_suffixes(normalized_path: &str) -> Vec<&str> {
+    let mut suffixes = Vec::new();
+    let trimmed = normalized_path.trim_matches('/');
+    if !trimmed.is_empty() {
+        suffixes.push(trimmed);
+    }
+    for (idx, ch) in trimmed.char_indices() {
+        if ch == '/' && idx + 1 < trimmed.len() {
+            suffixes.push(&trimmed[idx + 1..]);
+        }
+    }
+    suffixes
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn is_cache_fresh(meta_path: &Path, ttl_hours: u64) -> bool {
+    let Ok(bytes) = fs::read(meta_path) else {
+        return false;
+    };
+    let Ok(meta) = serde_json::from_slice::<CacheMeta>(&bytes) else {
+        return false;
+    };
+    let max_age_secs = ttl_hours.saturating_mul(3600);
+    now_unix_secs().saturating_sub(meta.fetched_at_unix_secs) < max_age_secs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_db() -> DetectableDb {
+        let json = r#"[
+            {
+                "id": "111",
+                "name": "Elden Ring",
+                "aliases": ["ELDEN RING"],
+                "executables": [
+                    { "name": "eldenring/game/eldenring.exe", "os": "win32", "is_launcher": false }
+                ],
+                "third_party_skus": [
+                    { "distributor": "steam", "id": "1245620" }
+                ]
+            },
+            {
+                "id": "222",
+                "name": "Portal 2",
+                "aliases": [],
+                "executables": [
+                    { "name": "portal2/portal2_linux", "os": "linux", "is_launcher": false },
+                    { "name": "portal2/portal2.exe", "os": "win32", "is_launcher": false }
+                ],
+                "third_party_skus": [
+                    { "distributor": "steam", "id": "620" }
+                ]
+            }
+        ]"#;
+        DetectableDb::from_json_bytes(json.as_bytes()).expect("parse sample db")
+    }
+
+    #[test]
+    fn prefers_linux_entry_on_linux_and_falls_back_to_win32() {
+        let db = sample_db();
+        let custom = HashMap::new();
+
+        let portal = GameInfo {
+            app_id: Some(SteamAppId(620)),
+            name: "Portal 2".to_owned(),
+            install_dir: Some("Portal 2".to_owned()),
+            exe_path: "/home/deck/.local/share/Steam/steamapps/common/Portal 2/portal2_linux"
+                .to_owned(),
+            exe_name: "portal2_linux".to_owned(),
+            is_proton: false,
+            is_non_steam: false,
+            launch_args: vec![],
+        };
+        let matched = db
+            .resolve_game(&portal, OsKind::Linux, &custom)
+            .expect("match portal 2");
+        assert_eq!(matched.relative_exe_path, "portal2/portal2_linux");
+        assert_eq!(matched.match_source, MatchSource::SteamAppId);
+
+        let elden = GameInfo {
+            app_id: Some(SteamAppId(1_245_620)),
+            name: "ELDEN RING".to_owned(),
+            install_dir: Some("ELDEN RING".to_owned()),
+            exe_path: "Z:\\steamapps\\common\\ELDEN RING\\Game\\eldenring.exe".to_owned(),
+            exe_name: "eldenring.exe".to_owned(),
+            is_proton: true,
+            is_non_steam: false,
+            launch_args: vec![],
+        };
+        let matched_linux = db
+            .resolve_game(&elden, OsKind::Linux, &custom)
+            .expect("match elden ring on linux via win32 fallback");
+        assert_eq!(matched_linux.relative_exe_path, "eldenring/game/eldenring.exe");
+
+        let matched_win = db
+            .resolve_game(&elden, OsKind::Windows, &custom)
+            .expect("match elden ring on windows");
+        assert_eq!(matched_win.relative_exe_path, "eldenring/game/eldenring.exe");
+    }
+
+    #[test]
+    fn custom_mapping_takes_priority() {
+        let db = sample_db();
+        let mut custom = HashMap::new();
+        custom.insert(
+            "mygame.exe".to_owned(),
+            CustomGameMapping {
+                discord_app_id: Some("999".to_owned()),
+                display_name: "My Custom Game".to_owned(),
+                executable_path: "CustomDir/mygame.exe".to_owned(),
+                arguments: Some("--stub".to_owned()),
+            },
+        );
+        let game = GameInfo {
+            app_id: None,
+            name: "Unknown".to_owned(),
+            install_dir: None,
+            exe_path: "Z:\\games\\mygame.exe".to_owned(),
+            exe_name: "mygame.exe".to_owned(),
+            is_proton: true,
+            is_non_steam: true,
+            launch_args: vec![],
+        };
+        let matched = db
+            .resolve_game(&game, OsKind::Linux, &custom)
+            .expect("match custom mapping");
+        assert_eq!(matched.match_source, MatchSource::CustomMapping);
+        assert_eq!(matched.discord_app_id, Some(DiscordAppId("999".to_owned())));
+        assert_eq!(matched.relative_exe_path, "customdir/mygame.exe");
+    }
+}

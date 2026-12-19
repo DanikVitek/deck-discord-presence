@@ -1,0 +1,389 @@
+use std::fs;
+use std::path::{
+    Component,
+    Path,
+    PathBuf,
+};
+use std::process::{
+    Child,
+    Command,
+    Stdio,
+};
+
+use anyhow::{
+    Context,
+    Result,
+    bail,
+};
+use deck_discord_protocol::GameInfo;
+use tracing::{
+    info,
+    warn,
+};
+
+use crate::config::StubMode;
+use crate::detectable::MatchedGame;
+
+/// Manages the lifecycle of the single active Option 2 idle stub process.
+#[derive(Debug)]
+pub struct StubManager {
+    isolated_root: PathBuf,
+    stub_mode: StubMode,
+    stub_binary_override: Option<PathBuf>,
+    active: Option<ActiveStub>,
+}
+
+#[derive(Debug)]
+struct ActiveStub {
+    child: Child,
+    exe_path: PathBuf,
+    stop_root: PathBuf,
+    created_manifest: Option<PathBuf>,
+    game_name: String,
+    discord_app_id: Option<String>,
+}
+
+impl StubManager {
+    /// Creates a new stub manager using `isolated_root` (e.g., `<data_dir>/stubs`).
+    #[must_use]
+    pub const fn new(
+        isolated_root: PathBuf,
+        stub_mode: StubMode,
+        stub_binary_override: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            isolated_root,
+            stub_mode,
+            stub_binary_override,
+            active: None,
+        }
+    }
+
+    /// Returns the path of the currently running stub executable, if any.
+    #[must_use]
+    pub fn active_path(&self) -> Option<&Path> {
+        self.active.as_ref().map(|s| s.exe_path.as_path())
+    }
+
+    /// Returns the display name of the currently active stub game, if any.
+    #[must_use]
+    pub fn active_game_name(&self) -> Option<&str> {
+        self.active.as_ref().map(|s| s.game_name.as_str())
+    }
+
+    /// Returns whether a stub child process is currently alive.
+    pub fn is_running(&mut self) -> bool {
+        let Some(active) = self.active.as_mut() else {
+            return false;
+        };
+        match active.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) | Err(_) => {
+                self.stop_stub();
+                false
+            },
+        }
+    }
+
+    /// Spawns (or replaces) the idle stub process at the target relative path.
+    pub fn start_stub(&mut self, matched: &MatchedGame, game: &GameInfo) -> Result<PathBuf> {
+        if let Some(active) = self.active.as_mut()
+            && active.game_name == matched.name
+            && active.discord_app_id.as_deref() == matched.discord_app_id.as_ref().map(|id| id.as_str())
+            && matches!(active.child.try_wait(), Ok(None))
+        {
+            return Ok(active.exe_path.clone());
+        }
+
+        self.stop_stub();
+
+        let stub_src = self.locate_stub_binary()?;
+        let rel_path = sanitize_relative_path(&matched.relative_exe_path)?;
+        let (target_path, stop_root, created_manifest) = self.prepare_target(&rel_path, game)?;
+
+        if let Some(parent) = target_path.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create stub directory {}", parent.display())
+            })?;
+        }
+
+        if target_path.exists() {
+            fs::remove_file(&target_path).with_context(|| {
+                format!("failed to replace stale stub at {}", target_path.display())
+            })?;
+        }
+
+        place_stub_binary(&stub_src, &target_path)?;
+
+        let mut cmd = Command::new(&target_path);
+        if let Some(ref raw_args) = matched.arguments {
+            for arg in raw_args.split_whitespace() {
+                cmd.arg(arg);
+            }
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let child = cmd.spawn().with_context(|| {
+            format!("failed to spawn stub process at {}", target_path.display())
+        })?;
+
+        info!(
+            game = %matched.name,
+            pid = child.id(),
+            stub = %target_path.display(),
+            "started Option 2 stub process"
+        );
+
+        let result_path = target_path.clone();
+        self.active = Some(ActiveStub {
+            child,
+            exe_path: target_path,
+            stop_root,
+            created_manifest,
+            game_name: matched.name.clone(),
+            discord_app_id: matched
+                .discord_app_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned()),
+        });
+        Ok(result_path)
+    }
+
+    /// Terminates any running stub process and cleans up files we created.
+    pub fn stop_stub(&mut self) {
+        let Some(mut active) = self.active.take() else {
+            return;
+        };
+        let pid = active.child.id();
+        let _ = active.child.kill();
+        let _ = active.child.wait();
+
+        if active.exe_path.exists()
+            && let Err(err) = fs::remove_file(&active.exe_path)
+        {
+            warn!(error = %err, path = %active.exe_path.display(), "failed to remove stub binary");
+        }
+        if let Some(manifest) = active.created_manifest
+            && manifest.exists()
+            && let Err(err) = fs::remove_file(&manifest)
+        {
+            warn!(error = %err, path = %manifest.display(), "failed to remove temporary appmanifest");
+        }
+        prune_empty_parents(&active.exe_path, &active.stop_root);
+        info!(game = %active.game_name, pid, "stopped Option 2 stub process");
+    }
+
+    fn locate_stub_binary(&self) -> Result<PathBuf> {
+        if let Some(ref override_path) = self.stub_binary_override {
+            if override_path.is_file() {
+                return Ok(override_path.clone());
+            }
+            bail!(
+                "configured stub binary override does not exist: {}",
+                override_path.display()
+            );
+        }
+        let bin_name = if cfg!(windows) {
+            "deck-discord-stub.exe"
+        } else {
+            "deck-discord-stub"
+        };
+        let current_exe =
+            std::env::current_exe().context("failed to determine current executable path")?;
+        if let Some(dir) = current_exe.parent() {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+        bail!(
+            "could not locate `{bin_name}` next to {}; place it in the same directory or set `stub_binary_override` in config.toml",
+            current_exe.display()
+        )
+    }
+
+    fn prepare_target(
+        &self,
+        rel_path: &Path,
+        game: &GameInfo,
+    ) -> Result<(PathBuf, PathBuf, Option<PathBuf>)> {
+        if let StubMode::SteamLibrary { ref path } = self.stub_mode
+            && let (Some(app_id), Some(install_dir)) = (game.app_id, game.install_dir.as_deref())
+        {
+            let safe_install_dir = sanitize_relative_path(install_dir)?;
+            let steamapps = path.join("steamapps");
+            let common = steamapps.join("common");
+            let target_root = common.join(&safe_install_dir);
+            let target_path = target_root.join(rel_path);
+            let manifest_path = steamapps.join(format!("appmanifest_{app_id}.acf"));
+
+            if target_root.exists() {
+                warn!(
+                    path = %target_root.display(),
+                    "real Steam game directory already exists; falling back to isolated stub mode"
+                );
+            } else {
+                fs::create_dir_all(&steamapps)?;
+                let created_manifest = if manifest_path.exists() {
+                    None
+                } else {
+                    let manifest = format!(
+                        "\"AppState\"\n{{\n\t\"appid\"\t\"{app_id}\"\n\t\"universe\"\t\"1\"\n\t\"name\"\t\"{}\"\n\t\"installdir\"\t\"{}\"\n\t\"StateFlags\"\t\"4\"\n}}\n",
+                        escape_vdf(&game.name),
+                        escape_vdf(install_dir),
+                    );
+                    fs::write(&manifest_path, manifest)?;
+                    Some(manifest_path)
+                };
+                return Ok((target_path, common, created_manifest));
+            }
+        }
+
+        let target_path = self.isolated_root.join(rel_path);
+        Ok((target_path, self.isolated_root.clone(), None))
+    }
+}
+
+impl Drop for StubManager {
+    fn drop(&mut self) {
+        self.stop_stub();
+    }
+}
+
+/// Validates and sanitizes a relative executable path received from matching logic.
+///
+/// Rejects empty paths, absolute paths, drive prefixes, parent directory (`..`)
+/// traversal, and NUL bytes.
+pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf> {
+    if raw.contains('\0') {
+        bail!("relative path contains NUL byte");
+    }
+    let normalized = raw.replace('\\', "/");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        bail!("relative path is empty");
+    }
+    if trimmed.starts_with('/') {
+        bail!("absolute paths are not allowed: {raw}");
+    }
+    // Reject Windows drive prefixes like `C:/...` on all platforms.
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        bail!("drive-prefixed paths are not allowed: {raw}");
+    }
+
+    let mut clean = PathBuf::new();
+    for component in Path::new(trimmed).components() {
+        match component {
+            Component::Normal(seg) => clean.push(seg),
+            Component::CurDir => {},
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("unsafe path component in `{raw}`");
+            },
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        bail!("relative path resolved to empty: {raw}");
+    }
+    Ok(clean)
+}
+
+fn place_stub_binary(src: &Path, dst: &Path) -> Result<()> {
+    if fs::hard_link(src, dst).is_ok() {
+        return Ok(());
+    }
+    fs::copy(src, dst)
+        .with_context(|| format!("failed to copy stub binary to {}", dst.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(dst, perms)?;
+    }
+    Ok(())
+}
+
+fn prune_empty_parents(file_path: &Path, stop_root: &Path) {
+    let mut current = file_path.parent();
+    while let Some(dir) = current {
+        if dir == stop_root || !dir.starts_with(stop_root) {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        current = dir.parent();
+    }
+}
+
+fn escape_vdf(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detectable::MatchSource;
+
+    #[test]
+    fn rejects_path_traversal_and_absolute_paths() {
+        assert!(sanitize_relative_path("../evil.exe").is_err());
+        assert!(sanitize_relative_path("foo/../../evil.exe").is_err());
+        assert!(sanitize_relative_path("/etc/passwd").is_err());
+        assert!(sanitize_relative_path("C:\\Windows\\System32\\cmd.exe").is_err());
+        assert!(sanitize_relative_path("bad\0path.exe").is_err());
+        assert!(sanitize_relative_path("").is_err());
+
+        let ok = sanitize_relative_path("GameDir\\Bin\\Game.exe").expect("valid path");
+        assert_eq!(ok, PathBuf::from("GameDir").join("Bin").join("Game.exe"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawns_and_cleans_up_real_stub_binary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stub_bin = dir.path().join("fake-stub");
+        fs::write(&stub_bin, "#!/bin/sh\nexec sleep 60\n").expect("write stub script");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stub_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+
+        let stubs_root = dir.path().join("stubs");
+        let mut manager = StubManager::new(stubs_root, StubMode::Isolated, Some(stub_bin));
+        let matched = MatchedGame {
+            discord_app_id: None,
+            name: "Test Game".to_owned(),
+            relative_exe_path: "testdir/testgame.exe".to_owned(),
+            arguments: Some("--mode=stub".to_owned()),
+            match_source: MatchSource::CustomMapping,
+        };
+        let game = GameInfo {
+            app_id: None,
+            name: "Test Game".to_owned(),
+            install_dir: None,
+            exe_path: "testdir/testgame.exe".to_owned(),
+            exe_name: "testgame.exe".to_owned(),
+            is_proton: false,
+            is_non_steam: true,
+            launch_args: vec![],
+        };
+
+        let spawned_path = manager.start_stub(&matched, &game).expect("spawn stub");
+        assert!(spawned_path.exists());
+        assert!(spawned_path.ends_with("testdir/testgame.exe"));
+        assert!(manager.is_running());
+
+        let pid = manager.active.as_ref().expect("active").child.id();
+        let cmdline = fs::read(format!("/proc/{pid}/cmdline")).expect("read cmdline");
+        let cmdline_str = String::from_utf8_lossy(&cmdline);
+        assert!(cmdline_str.contains("testdir/testgame.exe"));
+        assert!(cmdline_str.contains("--mode=stub"));
+
+        manager.stop_stub();
+        assert!(!spawned_path.exists());
+        assert!(!manager.is_running());
+    }
+}
