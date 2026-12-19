@@ -28,7 +28,7 @@ impl TrayIconKind {
 pub fn rgba_icon(kind: TrayIconKind) -> Vec<u8> {
     let size: i32 = 32;
     let (r, g, b) = kind.color();
-    let mut pixels = Vec::with_capacity((size * size * 4) as usize);
+    let mut pixels = Vec::with_capacity(32 * 32 * 4);
     for y in 0..size {
         for x in 0..size {
             let dx = x - 16;
@@ -59,7 +59,7 @@ pub fn rgba_icon(kind: TrayIconKind) -> Vec<u8> {
 pub fn argb_icon(kind: TrayIconKind) -> Vec<u8> {
     let rgba = rgba_icon(kind);
     let mut argb = Vec::with_capacity(rgba.len());
-    for chunk in rgba.chunks_exact(4) {
+    for chunk in rgba.as_chunks::<4>().0 {
         argb.push(chunk[3]); // A
         argb.push(chunk[0]); // R
         argb.push(chunk[1]); // G

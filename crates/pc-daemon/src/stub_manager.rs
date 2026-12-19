@@ -76,12 +76,11 @@ impl StubManager {
         let Some(active) = self.active.as_mut() else {
             return false;
         };
-        match active.child.try_wait() {
-            Ok(None) => true,
-            Ok(Some(_)) | Err(_) => {
-                self.stop_stub();
-                false
-            },
+        if let Ok(None) = active.child.try_wait() {
+            true
+        } else {
+            self.stop_stub();
+            false
         }
     }
 
@@ -89,7 +88,11 @@ impl StubManager {
     pub fn start_stub(&mut self, matched: &MatchedGame, game: &GameInfo) -> Result<PathBuf> {
         if let Some(active) = self.active.as_mut()
             && active.game_name == matched.name
-            && active.discord_app_id.as_deref() == matched.discord_app_id.as_ref().map(|id| id.as_str())
+            && active.discord_app_id.as_deref()
+                == matched
+                    .discord_app_id
+                    .as_ref()
+                    .map(deck_discord_protocol::DiscordAppId::as_str)
             && matches!(active.child.try_wait(), Ok(None))
         {
             return Ok(active.exe_path.clone());
@@ -102,9 +105,8 @@ impl StubManager {
         let (target_path, stop_root, created_manifest) = self.prepare_target(&rel_path, game)?;
 
         if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create stub directory {}", parent.display())
-            })?;
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create stub directory {}", parent.display()))?;
         }
 
         if target_path.exists() {
@@ -278,10 +280,10 @@ pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf> {
     for component in Path::new(trimmed).components() {
         match component {
             Component::Normal(seg) => clean.push(seg),
-            Component::CurDir => {},
+            Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 bail!("unsafe path component in `{raw}`");
-            },
+            }
         }
     }
     if clean.as_os_str().is_empty() {
@@ -345,7 +347,7 @@ mod tests {
     fn spawns_and_cleans_up_real_stub_binary() {
         let dir = tempfile::tempdir().expect("tempdir");
         let stub_bin = dir.path().join("fake-stub");
-        fs::write(&stub_bin, "#!/bin/sh\nexec sleep 60\n").expect("write stub script");
+        fs::write(&stub_bin, "#!/bin/sh\nsleep 2\n").expect("write stub script");
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&stub_bin, fs::Permissions::from_mode(0o755)).expect("chmod");

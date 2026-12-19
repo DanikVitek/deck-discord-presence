@@ -55,7 +55,7 @@ pub struct DetectableExecutable {
     pub arguments: Option<String>,
 }
 
-/// Third-party distributor SKU mapping (used to match Steam AppIDs directly).
+/// Third-party distributor SKU mapping (used to match Steam `AppID`s directly).
 #[derive(Debug, Clone, Deserialize)]
 pub struct ThirdPartySku {
     pub distributor: String,
@@ -173,16 +173,16 @@ impl DetectableDb {
         let meta_path = cache_dir.join("detectable.meta.json");
 
         if db_path.exists() && is_cache_fresh(&meta_path, ttl_hours) {
-            match fs::read(&db_path).and_then(|bytes| {
-                Self::from_json_bytes(&bytes).map_err(std::io::Error::other)
-            }) {
+            match fs::read(&db_path)
+                .and_then(|bytes| Self::from_json_bytes(&bytes).map_err(std::io::Error::other))
+            {
                 Ok(db) => {
                     info!(count = db.len(), path = %db_path.display(), "loaded cached Discord detectable DB");
                     return Ok(db);
-                },
+                }
                 Err(err) => {
                     warn!(error = %err, "failed to load cached detectable DB; refetching");
-                },
+                }
             }
         }
 
@@ -203,7 +203,7 @@ impl DetectableDb {
                     );
                     Ok(Self::default())
                 }
-            },
+            }
         }
     }
 
@@ -341,9 +341,8 @@ fn select_executable(
 ) -> Option<&DetectableExecutable> {
     let preferred_os = match pc_os {
         OsKind::Windows => ["win32", "win32"],
-        OsKind::Linux => ["linux", "win32"],
+        OsKind::Linux | OsKind::Other => ["linux", "win32"],
         OsKind::MacOs => ["darwin", "win32"],
-        OsKind::Other => ["linux", "win32"],
     };
 
     for os in preferred_os {
@@ -478,12 +477,18 @@ mod tests {
         let matched_linux = db
             .resolve_game(&elden, OsKind::Linux, &custom)
             .expect("match elden ring on linux via win32 fallback");
-        assert_eq!(matched_linux.relative_exe_path, "eldenring/game/eldenring.exe");
+        assert_eq!(
+            matched_linux.relative_exe_path,
+            "eldenring/game/eldenring.exe"
+        );
 
         let matched_win = db
             .resolve_game(&elden, OsKind::Windows, &custom)
             .expect("match elden ring on windows");
-        assert_eq!(matched_win.relative_exe_path, "eldenring/game/eldenring.exe");
+        assert_eq!(
+            matched_win.relative_exe_path,
+            "eldenring/game/eldenring.exe"
+        );
     }
 
     #[test]

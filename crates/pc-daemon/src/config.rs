@@ -80,7 +80,7 @@ pub struct PcConfig {
     pub detectable_db_ttl_hours: u64,
     /// Whether to show the system tray icon when a desktop session is available.
     pub enable_tray: bool,
-    /// Manual mappings keyed by Steam AppID string, executable name, or game title.
+    /// Manual mappings keyed by Steam `AppID` string, executable name, or game title.
     #[serde(default)]
     pub custom_mappings: HashMap<String, CustomGameMapping>,
 }
@@ -161,9 +161,8 @@ impl PcConfig {
         {
             use std::os::unix::fs::PermissionsExt;
             let perms = fs::Permissions::from_mode(0o600);
-            fs::set_permissions(path, perms).with_context(|| {
-                format!("failed to restrict permissions on {}", path.display())
-            })?;
+            fs::set_permissions(path, perms)
+                .with_context(|| format!("failed to restrict permissions on {}", path.display()))?;
         }
         Ok(())
     }

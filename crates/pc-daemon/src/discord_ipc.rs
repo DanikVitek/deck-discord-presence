@@ -1,7 +1,6 @@
 use std::path::Path;
 
 use anyhow::{
-    Context,
     Result,
     bail,
 };
@@ -120,12 +119,13 @@ async fn connect_windows(override_path: Option<&Path>) -> Result<LocalDiscordIpc
                 return Ok(LocalDiscordIpc {
                     stream: IpcStream(client),
                 });
-            },
+            }
             Err(err) => {
                 tracing::debug!(pipe = %name, error = %err, "Discord pipe candidate unavailable");
-            },
+            }
         }
     }
-    bail!("could not connect to local Discord named pipe (is Discord running on this PC?)")
-        .context("failed opening \\\\.\\pipe\\discord-ipc-0..9")
+    bail!(
+        "could not connect to local Discord named pipe \\\\.\\pipe\\discord-ipc-0..9 (is Discord running on this PC?)"
+    )
 }

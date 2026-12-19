@@ -166,7 +166,7 @@ async fn handle_client<S>(
                 pin,
                 minutes: clamped,
             }
-        },
+        }
         Ok(ControlCommand::RefreshDb) => {
             let (tx, rx) = tokio::sync::oneshot::channel();
             if actions_tx
@@ -188,7 +188,7 @@ async fn handle_client<S>(
                     },
                 }
             }
-        },
+        }
         Err(err) => ControlReply::Error {
             message: format!("invalid control command: {err}"),
         },

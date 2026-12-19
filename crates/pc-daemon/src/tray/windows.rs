@@ -53,12 +53,8 @@ pub fn spawn(
             let detail_item = MenuItem::new(format_detail_line(&initial), false, None);
             let pair_item = MenuItem::new("Open Pairing Window (5 min)", true, None);
             let refresh_item = MenuItem::new("Refresh Discord Games DB", true, None);
-            let autostart_item = CheckMenuItem::new(
-                "Auto-Start on Login",
-                true,
-                initial.autostart_enabled,
-                None,
-            );
+            let autostart_item =
+                CheckMenuItem::new("Auto-Start on Login", true, initial.autostart_enabled, None);
             let quit_item = MenuItem::new("Quit", true, None);
 
             menu.append(&status_item)?;
@@ -113,8 +109,7 @@ pub fn spawn(
                     pair_item.set_text(pair_text);
                     autostart_item.set_checked(snap.autostart_enabled);
                     let _ = tray.set_tooltip(Some(format_status_line(&snap)));
-                    if let Ok(next_icon) =
-                        Icon::from_rgba(rgba_icon(icon_kind_for(&snap)), 32, 32)
+                    if let Ok(next_icon) = Icon::from_rgba(rgba_icon(icon_kind_for(&snap)), 32, 32)
                     {
                         let _ = tray.set_icon(Some(next_icon));
                     }
@@ -134,8 +129,13 @@ fn pump_win32_messages(msg: &mut MSG) {
     // SAFETY: `msg` is a valid, aligned `MSG` struct and null `HWND` pumps all
     // queued messages for the current tray thread's message loop.
     unsafe {
-        while PeekMessageW(msg, std::ptr::null_mut::<std::ffi::c_void>() as HWND, 0, 0, PM_REMOVE)
-            != 0
+        while PeekMessageW(
+            msg,
+            std::ptr::null_mut::<std::ffi::c_void>() as HWND,
+            0,
+            0,
+            PM_REMOVE,
+        ) != 0
         {
             TranslateMessage(msg);
             DispatchMessageW(msg);

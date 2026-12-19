@@ -2,7 +2,10 @@ use std::net::{
     IpAddr,
     SocketAddr,
 };
-use std::path::PathBuf;
+use std::path::{
+    Path,
+    PathBuf,
+};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -101,7 +104,7 @@ enum Commands {
     },
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Copy, Subcommand)]
 enum AutostartAction {
     Enable {
         /// Linux login startup backend (`systemd` or `xdg`). Ignored on Windows.
@@ -118,7 +121,7 @@ enum AutostartAction {
     },
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Copy, Subcommand)]
 enum ConfigAction {
     Path,
     ShowToken,
@@ -147,7 +150,7 @@ async fn main() -> Result<()> {
     }) {
         Commands::Run { pair, no_tray } => {
             run_daemon(&config_path, &runtime_dir, pair, no_tray).await
-        },
+        }
         Commands::Pair { minutes } => {
             let reply = send_command(&runtime_dir, &ControlCommand::Pair { minutes }).await?;
             match reply {
@@ -156,30 +159,28 @@ async fn main() -> Result<()> {
                         "Pairing window open for {minutes} min — PIN: {}",
                         format_pin(&pin)
                     );
-                },
+                }
                 ControlReply::Error { message } => anyhow::bail!("{message}"),
                 _ => anyhow::bail!("unexpected daemon reply"),
             }
             Ok(())
-        },
+        }
         Commands::Autostart { action } => handle_autostart(action),
-        Commands::RefreshDb => {
-            match send_command(&runtime_dir, &ControlCommand::RefreshDb).await {
-                Ok(ControlReply::DbRefreshed { count }) => {
-                    println!("Refreshed Discord detectable DB ({count} entries).");
-                    Ok(())
-                },
-                Ok(ControlReply::Error { message }) => anyhow::bail!("{message}"),
-                Ok(_) => anyhow::bail!("unexpected daemon reply"),
-                Err(_) => {
-                    let data_dir = PcConfig::default_data_dir()?;
-                    let db = DetectableDb::fetch_and_save(&data_dir).await?;
-                    println!(
-                        "No running daemon; refreshed disk cache directly ({} entries).",
-                        db.len()
-                    );
-                    Ok(())
-                },
+        Commands::RefreshDb => match send_command(&runtime_dir, &ControlCommand::RefreshDb).await {
+            Ok(ControlReply::DbRefreshed { count }) => {
+                println!("Refreshed Discord detectable DB ({count} entries).");
+                Ok(())
+            }
+            Ok(ControlReply::Error { message }) => anyhow::bail!("{message}"),
+            Ok(_) => anyhow::bail!("unexpected daemon reply"),
+            Err(_) => {
+                let data_dir = PcConfig::default_data_dir()?;
+                let db = DetectableDb::fetch_and_save(&data_dir).await?;
+                println!(
+                    "No running daemon; refreshed disk cache directly ({} entries).",
+                    db.len()
+                );
+                Ok(())
             }
         },
         Commands::Status => {
@@ -188,7 +189,7 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&snapshot)?);
             }
             Ok(())
-        },
+        }
         Commands::Config { action } => handle_config(&config_path, action),
     }
 }
@@ -198,41 +199,42 @@ fn handle_autostart(action: AutostartAction) -> Result<()> {
         AutostartAction::Enable { mode } => {
             autostart::enable(mode)?;
             println!("Auto-start enabled.");
-        },
+        }
         AutostartAction::Disable { mode } => {
             autostart::disable(mode)?;
             println!("Auto-start disabled.");
-        },
+        }
         AutostartAction::Status { mode } => {
             let enabled = autostart::is_enabled(mode);
             println!("Auto-start enabled: {enabled}");
-        },
+        }
     }
     Ok(())
 }
 
-fn handle_config(config_path: &PathBuf, action: ConfigAction) -> Result<()> {
+fn handle_config(config_path: &Path, action: ConfigAction) -> Result<()> {
     match action {
         ConfigAction::Path => {
             println!("{}", config_path.display());
-        },
+        }
         ConfigAction::ShowToken => {
             let cfg = PcConfig::load_or_create(config_path)?;
             println!("{}", cfg.auth_token);
-        },
+        }
         ConfigAction::ResetToken => {
             let mut cfg = PcConfig::load_or_create(config_path)?;
             cfg.auth_token = auth::generate_token_hex();
             cfg.save(config_path)?;
             println!("Auth token rotated. Re-pair your Steam Deck to reconnect.");
-        },
+        }
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_daemon(
-    config_path: &PathBuf,
-    runtime_dir: &PathBuf,
+    config_path: &Path,
+    runtime_dir: &Path,
     open_pair_on_start: bool,
     no_tray: bool,
 ) -> Result<()> {
@@ -253,12 +255,9 @@ async fn run_daemon(
     );
 
     if open_pair_on_start {
-        let pin = state.open_pairing_window(Duration::from_secs(5 * 60));
+        let pin = state.open_pairing_window(Duration::from_mins(5));
         info!(pin = %format_pin(&pin), "pairing window open for 5 minutes");
-        println!(
-            "Pairing window open for 5 min — PIN: {}",
-            format_pin(&pin)
-        );
+        println!("Pairing window open for 5 min — PIN: {}", format_pin(&pin));
         send_pin_notification(&pin, 5);
     }
 
@@ -308,7 +307,7 @@ async fn run_daemon(
 
     let control_task = {
         let st = Arc::clone(&state);
-        let rdir = runtime_dir.clone();
+        let rdir = runtime_dir.to_path_buf();
         let tok = shutdown.child_token();
         tokio::spawn(async move {
             if let Err(err) = run_control_server(&rdir, st, ctrl_tx, tok).await {
@@ -334,6 +333,9 @@ async fn run_daemon(
         "deck-discord-pc started"
     );
 
+    let mut pairing_tick = tokio::time::interval(Duration::from_secs(5));
+    pairing_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     loop {
         tokio::select! {
             ctrl_c = tokio::signal::ctrl_c() => {
@@ -342,10 +344,15 @@ async fn run_daemon(
                 }
                 break;
             },
+            _ = pairing_tick.tick() => {
+                if state.snapshot().pairing_pin.is_some() {
+                    state.update_snapshot(|_| {});
+                }
+            },
             Some(action) = tray_rx.recv() => {
                 match action {
                     TrayAction::OpenPairing => {
-                        let pin = state.open_pairing_window(Duration::from_secs(5 * 60));
+                        let pin = state.open_pairing_window(Duration::from_mins(5));
                         info!(pin = %format_pin(&pin), "pairing window opened from tray");
                         send_pin_notification(&pin, 5);
                     },
@@ -405,7 +412,7 @@ async fn run_daemon(
 }
 
 async fn refresh_db_into(
-    data_dir: &PathBuf,
+    data_dir: &Path,
     db: &Arc<RwLock<DetectableDb>>,
     state: &Arc<DaemonState>,
 ) {
@@ -414,9 +421,9 @@ async fn refresh_db_into(
             let count = new_db.len();
             *db.write() = new_db;
             state.update_snapshot(|s| s.detectable_db_count = count);
-        },
+        }
         Err(err) => {
             warn!(error = %err, "failed refreshing Discord detectable DB");
-        },
+        }
     }
 }

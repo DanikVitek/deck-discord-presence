@@ -111,6 +111,7 @@ pub async fn run_tcp_listener(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_connection(
     stream: TcpStream,
     peer: SocketAddr,
@@ -153,7 +154,7 @@ async fn handle_connection(
                     write_frame(&mut writer, &Frame::server_message(&reply)?).await?;
                     // Pairing request closes cleanly; Deck reconnects with HMAC auth.
                     return Ok(());
-                },
+                }
                 Err(reason) => {
                     warn!(%peer, device = %device_name, reason, "pairing rejected");
                     let reply = ServerMessage::PairResult {
@@ -163,16 +164,16 @@ async fn handle_connection(
                     };
                     write_frame(&mut writer, &Frame::server_message(&reply)?).await?;
                     return Ok(());
-                },
+                }
             }
-        },
+        }
         ClientMessage::AuthResponse {
             device_name,
             response_hmac_hex,
         } => {
             let token = ctx.state.auth_token();
-            let valid = auth::verify_auth_hmac(&token, &nonce_hex, &response_hmac_hex)
-                .unwrap_or(false);
+            let valid =
+                auth::verify_auth_hmac(&token, &nonce_hex, &response_hmac_hex).unwrap_or(false);
             if !valid {
                 warn!(%peer, device = %device_name, "rejected unauthenticated Deck connection");
                 let reply = ServerMessage::AuthResult {
@@ -188,7 +189,7 @@ async fn handle_connection(
             };
             write_frame(&mut writer, &Frame::server_message(&reply)?).await?;
             device_name
-        },
+        }
         _ => return Ok(()),
     };
 
@@ -229,10 +230,7 @@ async fn handle_connection(
                 }
             },
             frame_res = read_frame(&mut reader) => {
-                let frame = match frame_res {
-                    Ok(Some(frame)) => frame,
-                    Ok(None) | Err(_) => break,
-                };
+                let Ok(Some(frame)) = frame_res else { break };
                 match frame {
                     Frame::Control(data) => {
                         let Ok(msg) = serde_json::from_slice::<ClientMessage>(&data) else {
@@ -335,8 +333,8 @@ async fn apply_active_game(ctx: &ServerContext, game: &GameInfo, out_tx: &mpsc::
         db.resolve_game(game, OsKind::current(), &ctx.custom_mappings)
     };
 
-    let (matched_name, discord_app_id, stub_path, stub_running) = match matched {
-        Some(matched_game) => {
+    let (matched_name, discord_app_id, stub_path, stub_running) =
+        if let Some(matched_game) = matched {
             let start_result = ctx.stub_manager.lock().start_stub(&matched_game, game);
             match start_result {
                 Ok(path) => (
@@ -353,14 +351,12 @@ async fn apply_active_game(ctx: &ServerContext, game: &GameInfo, out_tx: &mpsc::
                         None,
                         false,
                     )
-                },
+                }
             }
-        },
-        None => {
+        } else {
             ctx.stub_manager.lock().stop_stub();
             (None, None, None, false)
-        },
-    };
+        };
 
     ctx.state.update_snapshot(|s| {
         s.deck_game_name = Some(game.name.clone());
@@ -403,7 +399,7 @@ async fn spawn_ipc_bridge(
         Err(err) => {
             warn!(%channel, error = %err, "Option 3 Discord IPC connect failed");
             return None;
-        },
+        }
     };
 
     let (mut ipc_read, mut ipc_write) = ipc.into_split();
