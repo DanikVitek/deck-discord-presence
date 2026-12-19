@@ -15,13 +15,16 @@ pub struct LocalDiscordIpc {
     stream: IpcStream,
 }
 
-#[cfg(unix)]
-#[derive(Debug)]
-struct IpcStream(tokio::net::UnixStream);
-
-#[cfg(windows)]
-#[derive(Debug)]
-struct IpcStream(tokio::net::windows::named_pipe::NamedPipeClient);
+cfg_select! {
+    unix => {
+        #[derive(Debug)]
+        struct IpcStream(tokio::net::UnixStream);
+    }
+    windows => {
+        #[derive(Debug)]
+        struct IpcStream(tokio::net::windows::named_pipe::NamedPipeClient);
+    }
+}
 
 impl LocalDiscordIpc {
     /// Connects to the local Discord IPC socket (Linux) or named pipe (Windows).
@@ -34,18 +37,13 @@ impl LocalDiscordIpc {
         )
     )]
     pub async fn connect(override_path: Option<&Path>) -> Result<Self> {
-        #[cfg(unix)]
-        {
-            connect_unix(override_path).await
-        }
-        #[cfg(windows)]
-        {
-            connect_windows(override_path)
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = override_path;
-            bail!("local Discord IPC is not supported on this operating system");
+        cfg_select! {
+            unix => connect_unix(override_path).await,
+            windows => connect_windows(override_path),
+            _ => {
+                let _ = override_path;
+                bail!("local Discord IPC is not supported on this operating system");
+            }
         }
     }
 

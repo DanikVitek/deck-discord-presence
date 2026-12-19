@@ -182,10 +182,9 @@ impl StubManager {
                 override_path.display()
             );
         }
-        let bin_name = if cfg!(windows) {
-            "deck-discord-stub.exe"
-        } else {
-            "deck-discord-stub"
+        let bin_name = cfg_select! {
+            windows => "deck-discord-stub.exe",
+            _ => "deck-discord-stub",
         };
         let current_exe =
             std::env::current_exe().context("failed to determine current executable path")?;

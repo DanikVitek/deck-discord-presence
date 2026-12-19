@@ -30,16 +30,18 @@ fn build_launcher(mode: AutostartMode) -> Result<auto_launch::AutoLaunch> {
         .set_app_path(exe_str)
         .set_args(&["run"]);
 
-    #[cfg(target_os = "linux")]
-    {
-        let linux_mode = match mode {
-            AutostartMode::Systemd => auto_launch::LinuxLaunchMode::Systemd,
-            AutostartMode::Xdg => auto_launch::LinuxLaunchMode::XdgAutostart,
-        };
-        builder.set_linux_launch_mode(linux_mode);
+    cfg_select! {
+        target_os = "linux" => {
+            let linux_mode = match mode {
+                AutostartMode::Systemd => auto_launch::LinuxLaunchMode::Systemd,
+                AutostartMode::Xdg => auto_launch::LinuxLaunchMode::XdgAutostart,
+            };
+            builder.set_linux_launch_mode(linux_mode);
+        }
+        _ => {
+            let _ = mode;
+        }
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = mode;
 
     builder
         .build()
@@ -71,36 +73,30 @@ pub fn is_enabled(mode: AutostartMode) -> bool {
 /// Returns whether OS login auto-start is enabled via any supported mode.
 #[must_use]
 pub fn is_any_enabled() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        is_enabled(AutostartMode::Systemd) || is_enabled(AutostartMode::Xdg)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        is_enabled(AutostartMode::Systemd)
+    cfg_select! {
+        target_os = "linux" => is_enabled(AutostartMode::Systemd) || is_enabled(AutostartMode::Xdg),
+        _ => is_enabled(AutostartMode::Systemd),
     }
 }
 
 /// Disables all enabled OS login auto-start entries.
 pub fn disable_all() -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut first_err = None;
-        for mode in [AutostartMode::Systemd, AutostartMode::Xdg] {
-            if is_enabled(mode)
-                && let Err(err) = disable(mode)
-                && first_err.is_none()
-            {
-                first_err = Some(err);
+    cfg_select! {
+        target_os = "linux" => {
+            let mut first_err = None;
+            for mode in [AutostartMode::Systemd, AutostartMode::Xdg] {
+                if is_enabled(mode)
+                    && let Err(err) = disable(mode)
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
             }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            Ok(())
         }
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-        Ok(())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        disable(AutostartMode::Systemd)
+        _ => disable(AutostartMode::Systemd),
     }
 }

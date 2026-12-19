@@ -1,10 +1,15 @@
 //! Cross-platform system tray integration and desktop PIN notifications.
 
 pub mod icon;
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "windows")]
-mod windows;
+cfg_select! {
+    target_os = "linux" => {
+        mod linux;
+    }
+    target_os = "windows" => {
+        mod windows;
+    }
+    _ => {}
+}
 
 use std::sync::Arc;
 
@@ -123,20 +128,19 @@ pub async fn spawn_tray(
     actions_tx: mpsc::Sender<TrayAction>,
     shutdown: CancellationToken,
 ) {
-    #[cfg(target_os = "linux")]
-    {
-        if let Err(err) = linux::spawn(state, actions_tx, shutdown).await {
-            warn!(error = %err, "system tray unavailable; continuing headless");
+    cfg_select! {
+        target_os = "linux" => {
+            if let Err(err) = linux::spawn(state, actions_tx, shutdown).await {
+                warn!(error = %err, "system tray unavailable; continuing headless");
+            }
         }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Err(err) = windows::spawn(&state, actions_tx, shutdown) {
-            warn!(error = %err, "system tray unavailable; continuing headless");
+        target_os = "windows" => {
+            if let Err(err) = windows::spawn(&state, actions_tx, shutdown) {
+                warn!(error = %err, "system tray unavailable; continuing headless");
+            }
         }
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    {
-        let _ = (state, actions_tx, shutdown);
+        _ => {
+            let _ = (state, actions_tx, shutdown);
+        }
     }
 }

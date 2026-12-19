@@ -60,14 +60,11 @@ impl OsKind {
     /// Returns the OS identifier for the currently compiled target.
     #[must_use]
     pub const fn current() -> Self {
-        if cfg!(target_os = "linux") {
-            Self::Linux
-        } else if cfg!(target_os = "windows") {
-            Self::Windows
-        } else if cfg!(target_os = "macos") {
-            Self::MacOs
-        } else {
-            Self::Other
+        cfg_select! {
+            target_os = "linux" => Self::Linux,
+            target_os = "windows" => Self::Windows,
+            target_os = "macos" => Self::MacOs,
+            _ => Self::Other,
         }
     }
 

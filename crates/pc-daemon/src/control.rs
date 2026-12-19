@@ -27,10 +27,15 @@ use crate::state::{
     StatusSnapshot,
 };
 
-#[cfg(unix)]
-const CONTROL_SOCK_NAME: &str = "pc-control.sock";
-#[cfg(windows)]
-const CONTROL_PORT_FILE: &str = "pc-control.port";
+cfg_select! {
+    unix => {
+        const CONTROL_SOCK_NAME: &str = "pc-control.sock";
+    }
+    windows => {
+        const CONTROL_PORT_FILE: &str = "pc-control.port";
+    }
+    _ => {}
+}
 
 /// Local CLI → running daemon control commands.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,54 +76,48 @@ pub async fn run_control_server(
     actions_tx: mpsc::Sender<ControlAction>,
     shutdown: CancellationToken,
 ) -> Result<()> {
-    #[cfg(unix)]
-    {
-        run_unix_control_server(runtime_dir, state, actions_tx, shutdown).await
-    }
-    #[cfg(windows)]
-    {
-        run_windows_control_server(runtime_dir, state, actions_tx, shutdown).await
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (runtime_dir, state, actions_tx, shutdown);
-        Ok(())
+    cfg_select! {
+        unix => run_unix_control_server(runtime_dir, state, actions_tx, shutdown).await,
+        windows => run_windows_control_server(runtime_dir, state, actions_tx, shutdown).await,
+        _ => {
+            let _ = (runtime_dir, state, actions_tx, shutdown);
+            Ok(())
+        }
     }
 }
 
 /// Sends a single [`ControlCommand`] to a running daemon instance if present.
 pub async fn send_command(runtime_dir: &Path, cmd: &ControlCommand) -> Result<ControlReply> {
-    #[cfg(unix)]
-    {
-        let sock_path = runtime_dir.join(CONTROL_SOCK_NAME);
-        let stream = tokio::net::UnixStream::connect(&sock_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "no running deck-discord-pc daemon found at {}",
-                    sock_path.display()
-                )
-            })?;
-        exchange_json_line(stream, cmd).await
-    }
-    #[cfg(windows)]
-    {
-        let port_path = runtime_dir.join(CONTROL_PORT_FILE);
-        let port_str = std::fs::read_to_string(&port_path)
-            .with_context(|| "no running deck-discord-pc daemon found")?;
-        let port: u16 = port_str
-            .trim()
-            .parse()
-            .with_context(|| format!("invalid {CONTROL_PORT_FILE} file"))?;
-        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .context("failed connecting to running deck-discord-pc control port")?;
-        exchange_json_line(stream, cmd).await
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (runtime_dir, cmd);
-        anyhow::bail!("control socket not supported on this platform")
+    cfg_select! {
+        unix => {
+            let sock_path = runtime_dir.join(CONTROL_SOCK_NAME);
+            let stream = tokio::net::UnixStream::connect(&sock_path)
+                .await
+                .with_context(|| {
+                    format!(
+                        "no running deck-discord-pc daemon found at {}",
+                        sock_path.display()
+                    )
+                })?;
+            exchange_json_line(stream, cmd).await
+        }
+        windows => {
+            let port_path = runtime_dir.join(CONTROL_PORT_FILE);
+            let port_str = std::fs::read_to_string(&port_path)
+                .with_context(|| "no running deck-discord-pc daemon found")?;
+            let port: u16 = port_str
+                .trim()
+                .parse()
+                .with_context(|| format!("invalid {CONTROL_PORT_FILE} file"))?;
+            let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .context("failed connecting to running deck-discord-pc control port")?;
+            exchange_json_line(stream, cmd).await
+        }
+        _ => {
+            let _ = (runtime_dir, cmd);
+            anyhow::bail!("control socket not supported on this platform")
+        }
     }
 }
 
