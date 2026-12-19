@@ -11,6 +11,8 @@ cfg_select! {
     _ => {}
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+use core::time::Duration;
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
@@ -98,18 +100,43 @@ pub fn format_pairing_label(snapshot: &StatusSnapshot) -> String {
     }
 }
 
-/// Best-effort desktop notification showing the newly opened pairing PIN.
-pub fn send_pin_notification(pin: &str, minutes: u64) {
+fn build_pin_notification(pin: &str, minutes: u64) -> notify_rust::Notification {
     let body = format!(
         "Enter PIN {} on your Steam Deck (expires in {minutes} min).",
         format_pin(pin)
     );
-    if let Err(err) = notify_rust::Notification::new()
+    let mut notification = notify_rust::Notification::new();
+    notification
+        .appname("Deck Discord Presence")
         .summary("Steam Deck Discord Relay — Pairing Open")
-        .body(&body)
-        .show()
-    {
-        warn!(error = %err, "failed to show desktop pairing notification");
+        .body(&body);
+    notification
+}
+
+/// Best-effort desktop notification showing the newly opened pairing PIN.
+pub async fn send_pin_notification(pin: &str, minutes: u64) {
+    let notification = build_pin_notification(pin, minutes);
+    cfg_select! {
+        all(unix, not(target_os = "macos")) => {
+            match tokio::time::timeout(Duration::from_secs(5), notification.show_async()).await {
+                Ok(Ok(_handle)) => {}
+                Ok(Err(err)) => {
+                    warn!(error = %err, "failed to show desktop pairing notification");
+                }
+                Err(_) => {
+                    warn!("timed out showing desktop pairing notification");
+                }
+            }
+        }
+        _ => match tokio::task::spawn_blocking(move || notification.show()).await {
+            Ok(Ok(_handle)) => {}
+            Ok(Err(err)) => {
+                warn!(error = %err, "failed to show desktop pairing notification");
+            }
+            Err(err) => {
+                warn!(error = %err, "desktop notification task failed");
+            }
+        },
     }
 }
 
@@ -142,5 +169,36 @@ pub async fn spawn_tray(
         _ => {
             let _ = (state, actions_tx, shutdown);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_pin_notification_contents() {
+        let notification = build_pin_notification("045065", 5);
+        assert_eq!(notification.appname, "Deck Discord Presence");
+        assert_eq!(
+            notification.summary,
+            "Steam Deck Discord Relay — Pairing Open"
+        );
+        assert_eq!(
+            notification.body,
+            "Enter PIN 045-065 on your Steam Deck (expires in 5 min)."
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn show_async_does_not_panic_inside_tokio_runtime() {
+        let notification = build_pin_notification("045065", 5);
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            notification.show_async_at_bus("deck_discord_test_nonexistent"),
+        )
+        .await;
+        assert!(matches!(res, Ok(Err(_))));
     }
 }

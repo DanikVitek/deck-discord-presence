@@ -235,6 +235,12 @@ fn handle_config(config_path: &Path, action: ConfigAction) -> Result<()> {
     Ok(())
 }
 
+fn notify_pin_in_background(pin: String, minutes: u64) {
+    tokio::spawn(async move {
+        send_pin_notification(&pin, minutes).await;
+    });
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "daemon startup wiring and main shutdown select loop"
@@ -265,7 +271,7 @@ async fn run_daemon(
         let pin = state.open_pairing_window(Duration::from_mins(5));
         info!(pin = %format_pin(&pin), "pairing window open for 5 minutes");
         println!("Pairing window open for 5 min — PIN: {}", format_pin(&pin));
-        send_pin_notification(&pin, 5);
+        notify_pin_in_background(pin, 5);
     }
 
     let db = Arc::new(RwLock::new(db));
@@ -359,7 +365,7 @@ async fn run_daemon(
                     TrayAction::OpenPairing => {
                         let pin = state.open_pairing_window(Duration::from_mins(5));
                         info!(pin = %format_pin(&pin), "pairing window opened from tray");
-                        send_pin_notification(&pin, 5);
+                        notify_pin_in_background(pin, 5);
                     },
                     TrayAction::RefreshDb => {
                         if let Err(err) = DetectableDb::refresh_shared(&data_dir, &db, &state).await {
@@ -396,7 +402,7 @@ async fn run_daemon(
                     },
                     ControlAction::PairingOpened { pin, minutes } => {
                         info!(pin = %format_pin(&pin), minutes, "pairing window opened via CLI");
-                        send_pin_notification(&pin, minutes);
+                        notify_pin_in_background(pin, minutes);
                     },
                 }
             },
