@@ -28,9 +28,9 @@ use serde::{
 pub struct DeckConfig {
     /// Master enable switch for the relay.
     pub enabled: bool,
-    /// Enable Option 2 (game detection + heartbeats for PC stub process).
+    /// Enable PC stub relay (game detection + heartbeats for PC stub process).
     pub stub_relay_enabled: bool,
-    /// Enable Option 3 (`discord-ipc-0` SDK tunneling to PC Discord).
+    /// Enable Discord SDK IPC tunnel (`discord-ipc-0` forwarding to PC Discord).
     pub ipc_tunnel_enabled: bool,
     /// Automatically launch `deck-discord-pipe-bridge.exe` into running Proton prefixes.
     pub proton_auto_bridge: bool,

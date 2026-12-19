@@ -21,7 +21,7 @@ use serde::{
     Serialize,
 };
 
-/// Controls where Option 2 places the idle stub executable.
+/// Controls where the PC stub relay places the idle stub executable.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum StubMode {

@@ -47,7 +47,7 @@ use tokio_util::sync::CancellationToken;
 
 #[expect(
     clippy::too_many_lines,
-    reason = "full end-to-end test covering pairing, Option 2 stub, Option 3 IPC, and teardown"
+    reason = "full end-to-end test covering pairing, stub relay, SDK IPC tunnel, and teardown"
 )]
 #[tokio::test]
 async fn end_to_end_pairing_stub_and_ipc_relay() {
@@ -185,7 +185,7 @@ async fn end_to_end_pairing_stub_and_ipc_relay() {
     .await
     .expect("connected to pc");
 
-    // 6. Test Option 2: GameStarted spawns stub on PC and pushes PcStatus.
+    // 6. Test stub relay: GameStarted spawns stub on PC and pushes PcStatus.
     let game = GameInfo {
         app_id: Some(SteamAppId(424_242)),
         name: "Test Quest Game".to_owned(),
@@ -216,7 +216,7 @@ async fn end_to_end_pairing_stub_and_ipc_relay() {
         Some("Test Quest Game")
     );
 
-    // 7. Test Option 3: raw Discord IPC bytes tunnel end-to-end.
+    // 7. Test SDK IPC tunnel: raw Discord IPC bytes tunnel end-to-end.
     tokio::time::timeout(Duration::from_secs(5), async {
         while !deck_sock.exists() {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -239,7 +239,7 @@ async fn end_to_end_pairing_stub_and_ipc_relay() {
         .expect("ipc read ok");
     assert_eq!(&reply[..n], b"ACK:SET_ACTIVITY:424242");
 
-    // 8. Test Option 2 stop & clean teardown.
+    // 8. Test stub relay stop & clean teardown.
     to_lan_tx
         .send(Frame::client_message(&ClientMessage::GameStopped).expect("encode stop"))
         .await

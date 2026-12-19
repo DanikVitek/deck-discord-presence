@@ -1,9 +1,9 @@
 //! PC-side daemon for the Steam Deck → PC Discord activity relay.
 //!
 //! Combines:
-//! - Option 2: caches Discord's detectable games database and spawns an idle
+//! - PC stub process: caches Discord's detectable games database and spawns an idle
 //!   `deck-discord-stub` executable at the game's expected relative path.
-//! - Option 3: multiplexes raw `discord-ipc-0` byte streams from the Steam Deck
+//! - Discord SDK IPC tunnel: multiplexes raw `discord-ipc-0` byte streams from the Steam Deck
 //!   to the local PC Discord Unix socket (Linux) or named pipe (Windows).
 
 pub mod autostart;

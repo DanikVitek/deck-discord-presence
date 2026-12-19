@@ -27,7 +27,7 @@ use tracing::{
 use crate::config::StubMode;
 use crate::detectable::MatchedGame;
 
-/// Manages the lifecycle of the single active Option 2 idle stub process.
+/// Manages the lifecycle of the single active idle stub process.
 #[derive(Debug)]
 pub struct StubManager {
     isolated_root: PathBuf,
@@ -140,7 +140,7 @@ impl StubManager {
             game = %matched.name,
             pid = child.id(),
             stub = %target_path.display(),
-            "started Option 2 stub process"
+            "started stub process"
         );
 
         let result_path = target_path.clone();
@@ -169,7 +169,7 @@ impl StubManager {
             active.created_manifest.as_deref(),
             &active.stop_root,
         );
-        info!(game = %active.game_name, pid, "stopped Option 2 stub process");
+        info!(game = %active.game_name, pid, "stopped stub process");
     }
 
     fn locate_stub_binary(&self) -> Result<PathBuf> {

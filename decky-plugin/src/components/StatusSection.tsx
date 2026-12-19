@@ -60,7 +60,7 @@ export const StatusSection: FC<StatusSectionProps> = ({ state }) => {
       </PanelSectionRow>
       <PanelSectionRow>
         <Field
-          label="PC Stub (Option 2)"
+          label="PC Stub Process"
           description={
             state.pc_discord_app_id
               ? `App ID: ${state.pc_discord_app_id}`
@@ -72,7 +72,7 @@ export const StatusSection: FC<StatusSectionProps> = ({ state }) => {
       </PanelSectionRow>
       <PanelSectionRow>
         <Field
-          label="SDK IPC (Option 3)"
+          label="SDK IPC Tunnel"
           description={state.ipc_socket_path ?? "Socket inactive"}
         >
           {state.pc_ipc_active_channels} active / {state.local_ipc_clients} local

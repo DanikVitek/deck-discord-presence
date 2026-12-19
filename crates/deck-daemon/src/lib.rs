@@ -3,7 +3,7 @@
 //! Runs as user `deck` (no root required) under the Decky Loader 4.0 plugin
 //! (or standalone), polling `/proc` for running native/Proton/non-Steam games,
 //! serving `/run/user/<uid>/discord-ipc-0` plus a loopback TCP endpoint for the
-//! Proton named-pipe bridge, and tunneling both Option 2 and Option 3 over a
+//! Proton named-pipe bridge, and tunneling both game-state heartbeats and Discord SDK IPC traffic over a
 //! single authenticated LAN TCP connection to `deck-discord-pc`.
 
 pub mod config;

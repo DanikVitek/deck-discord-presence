@@ -60,7 +60,7 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(
     name = "deck-discord-pc",
-    about = "PC daemon for the Steam Deck → PC Discord activity relay (Options 2 + 3)"
+    about = "PC daemon for the Steam Deck → PC Discord activity relay"
 )]
 struct Cli {
     /// Override path to `config.toml`.

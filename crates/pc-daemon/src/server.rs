@@ -62,7 +62,7 @@ pub struct ServerContext {
     pub cache_dir: PathBuf,
 }
 
-/// Runs the authenticated TCP relay server handling Option 2 + Option 3 traffic.
+/// Runs the authenticated TCP relay server handling game-state and Discord IPC traffic.
 pub async fn run_tcp_server(
     bind_addr: SocketAddr,
     ctx: Arc<ServerContext>,
@@ -410,7 +410,7 @@ async fn spawn_ipc_bridge(
     let ipc = match LocalDiscordIpc::connect(discord_ipc_override.as_deref()).await {
         Ok(conn) => conn,
         Err(err) => {
-            warn!(%channel, error = %err, "Option 3 Discord IPC connect failed");
+            warn!(%channel, error = %err, "Discord IPC connect failed");
             return None;
         }
     };

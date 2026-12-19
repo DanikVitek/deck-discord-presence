@@ -56,7 +56,7 @@ export const SettingsSection: FC<SettingsSectionProps> = ({
       </PanelSectionRow>
       <PanelSectionRow>
         <ToggleField
-          label="Option 2: PC Stub Process"
+          label="PC Stub Process"
           description="Official game ID, Quests, offline & non-Steam games."
           checked={state.config.stub_relay_enabled}
           onChange={(stub_relay_enabled) => applyPatch({ stub_relay_enabled })}
@@ -64,7 +64,7 @@ export const SettingsSection: FC<SettingsSectionProps> = ({
       </PanelSectionRow>
       <PanelSectionRow>
         <ToggleField
-          label="Option 3: SDK IPC Tunnel"
+          label="SDK IPC Tunnel"
           description="Forward discord-ipc-0 for live map, party & join state."
           checked={state.config.ipc_tunnel_enabled}
           onChange={(ipc_tunnel_enabled) => applyPatch({ ipc_tunnel_enabled })}

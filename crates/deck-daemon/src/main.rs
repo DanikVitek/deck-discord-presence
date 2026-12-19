@@ -53,7 +53,7 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(
     name = "deck-discord-deck",
-    about = "Steam Deck daemon for the Discord activity relay (Options 2 + 3)"
+    about = "Steam Deck daemon for the Discord activity relay"
 )]
 struct Cli {
     /// Directory containing persistent `settings.json`.
@@ -190,7 +190,7 @@ async fn main() -> Result<()> {
         shutdown,
     };
 
-    // Spawn /proc watcher loop (Option 2 + Proton auto-bridge trigger).
+    // Spawn /proc watcher loop (game detection + Proton auto-bridge trigger).
     let watcher_task = tokio::spawn(run_proc_watcher_loop(
         Arc::clone(&runtime.state),
         runtime.to_lan_tx.clone(),
@@ -350,7 +350,7 @@ fn spawn_workers(
         let tok = token.clone();
         Some(tokio::spawn(async move {
             if let Err(err) = run_ipc_listeners(sock, port, reg, tx, st, tok).await {
-                warn!(error = %err, "Option 3 IPC listener exited");
+                warn!(error = %err, "Discord IPC listener exited");
             }
         }))
     } else {

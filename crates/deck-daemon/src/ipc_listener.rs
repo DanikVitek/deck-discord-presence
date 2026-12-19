@@ -168,7 +168,7 @@ pub async fn run_ipc_listeners(
     info!(
         unix_socket = %unix_socket_path.display(),
         bridge_tcp = %bridge_addr,
-        "Option 3 local Discord IPC listeners active"
+        "local Discord IPC listeners active"
     );
     state.update(|s| {
         s.ipc_socket_path = Some(unix_socket_path.display().to_string());

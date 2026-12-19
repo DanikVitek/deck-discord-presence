@@ -20,11 +20,11 @@ pub enum ClientMessage {
         device_name: String,
         response_hmac_hex: String,
     },
-    /// Signals that a game started on the Steam Deck (Option 2).
+    /// Signals that a game started on the Steam Deck.
     GameStarted(GameInfo),
-    /// Periodic keepalive carrying the currently active game (Option 2).
+    /// Periodic keepalive carrying the currently active game.
     GameHeartbeat(GameInfo),
-    /// Signals that the previously active game exited (Option 2).
+    /// Signals that the previously active game exited.
     GameStopped,
     /// Requests that the PC daemon refresh its cached Discord detectable database.
     RefreshDetectableDb,
