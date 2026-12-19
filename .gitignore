@@ -4,4 +4,7 @@ decky-plugin/dist/
 decky-plugin/bin/
 dist-packages/
 chat-export.pdf
+decky-plugin/.venv/
+**/__pycache__/
+*.py[cod]
 .DS_Store

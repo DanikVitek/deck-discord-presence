@@ -1,0 +1,50 @@
+{
+  "languages": {
+    "Python": {
+      "language_servers": ["basedpyright", "ruff", "!pyright", "!pylsp"],
+      "formatter": [
+        { "code_action": "source.organizeImports.ruff" },
+        { "language_server": { "name": "ruff" } }
+      ]
+    }
+  },
+  "lsp": {
+    "basedpyright": {
+      "settings": {
+        "python": {
+          "pythonPath": "decky-plugin/.venv/bin/python"
+        },
+        "basedpyright.analysis": {
+          "typeCheckingMode": "standard",
+          "autoSearchPaths": true,
+          "useLibraryCodeForTypes": true,
+          "extraPaths": ["decky-plugin"],
+          "stubPath": "decky-plugin"
+        }
+      }
+    },
+    "pyright": {
+      "settings": {
+        "python": {
+          "pythonPath": "decky-plugin/.venv/bin/python"
+        },
+        "python.analysis": {
+          "extraPaths": ["decky-plugin"],
+          "stubPath": "decky-plugin"
+        }
+      }
+    },
+    "ty": {
+      "settings": {
+        "extraPaths": ["decky-plugin"]
+      }
+    },
+    "ruff": {
+      "initialization_options": {
+        "settings": {
+          "configuration": "decky-plugin/pyproject.toml"
+        }
+      }
+    }
+  }
+}
