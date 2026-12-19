@@ -1,6 +1,6 @@
 # Steam Deck Discord Activity Relay
 
-Relay your active **Steam Deck** game sessions and live **Discord SDK Rich Presence** to your **PC's Discord client over LAN** — with **zero Discord running on the Steam Deck**, **no SSH/socat/npiperelay setup**, **Game Mode configuration via Decky Loader 4.0**, and a **cross-platform PC daemon with system tray & OS auto-start**.
+Relay your active **Steam Deck** game sessions and live **Discord SDK Rich Presence** to your **PC's Discord client over LAN** — **without Discord running on the Steam Deck**, **no SSH/socat/npiperelay setup**, **Game Mode configuration via Decky Loader 4.0**, and a **cross-platform PC daemon with system tray & OS auto-start**.
 
 ## How It Works
 
