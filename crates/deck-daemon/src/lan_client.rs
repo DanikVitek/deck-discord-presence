@@ -1,9 +1,9 @@
-use std::net::{
+use core::net::{
     Ipv4Addr,
     SocketAddr,
 };
+use core::time::Duration;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{
     Context,

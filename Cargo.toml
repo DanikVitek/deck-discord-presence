@@ -53,6 +53,8 @@ missing_debug_implementations = "warn"
 disallowed_types = "warn"
 allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
+std_instead_of_core = "warn"
+non_std_lazy_statics = "warn"
 correctness = { level = "deny", priority = -1 }
 suspicious = { level = "deny", priority = -1 }
 style = { level = "warn", priority = -1 }

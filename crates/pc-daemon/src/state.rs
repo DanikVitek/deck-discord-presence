@@ -1,8 +1,6 @@
+use core::time::Duration;
 use std::sync::Arc;
-use std::time::{
-    Duration,
-    Instant,
-};
+use std::time::Instant;
 
 use deck_discord_protocol::{
     DiscordAppId,

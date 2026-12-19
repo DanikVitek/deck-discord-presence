@@ -1,6 +1,10 @@
-use std::net::{
+use core::net::{
     Ipv4Addr,
     SocketAddr,
+};
+use core::sync::atomic::{
+    AtomicU32,
+    Ordering,
 };
 use std::os::unix::fs::{
     FileTypeExt,
@@ -11,10 +15,6 @@ use std::path::{
     PathBuf,
 };
 use std::sync::Arc;
-use std::sync::atomic::{
-    AtomicU32,
-    Ordering,
-};
 
 use anyhow::{
     Context,

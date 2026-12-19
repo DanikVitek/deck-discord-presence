@@ -395,7 +395,7 @@ mod tests {
             if !cmdline.is_empty() {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            std::thread::sleep(core::time::Duration::from_millis(5));
         }
         let cmdline_str = String::from_utf8_lossy(&cmdline);
         assert!(cmdline_str.contains("testdir/testgame.exe"));

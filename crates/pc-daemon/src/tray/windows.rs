@@ -116,7 +116,7 @@ pub fn spawn(
                     }
                 }
 
-                thread::sleep(std::time::Duration::from_millis(50));
+                thread::sleep(core::time::Duration::from_millis(50));
             }
             Ok(())
         })
@@ -135,7 +135,7 @@ fn pump_win32_messages(msg: &mut MSG) {
     unsafe {
         while PeekMessageW(
             msg,
-            std::ptr::null_mut::<std::ffi::c_void>() as HWND,
+            core::ptr::null_mut::<core::ffi::c_void>() as HWND,
             0,
             0,
             PM_REMOVE,

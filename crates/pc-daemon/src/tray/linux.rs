@@ -1,17 +1,15 @@
-// `#[zbus::interface]` expands to a sibling `Interface` impl that uses
-// `std::collections::HashMap` internally.
 #![expect(
     clippy::disallowed_types,
     reason = "#[zbus::interface] expands to a sibling Interface impl referencing std::collections::HashMap"
 )]
 
-use std::collections::BTreeMap;
-use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{
+use core::pin::Pin;
+use core::sync::atomic::{
     AtomicU32,
     Ordering,
 };
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use anyhow::{
     Result,
@@ -113,7 +111,7 @@ impl MenuItemId {
 impl TryFrom<i32> for MenuItemId {
     type Error = ();
 
-    fn try_from(value: i32) -> std::result::Result<Self, Self::Error> {
+    fn try_from(value: i32) -> core::result::Result<Self, Self::Error> {
         Self::ALL
             .into_iter()
             .find(|item| item.as_i32() == value)
@@ -567,7 +565,7 @@ async fn next_stream_item<S>(stream: &mut S) -> Option<S::Item>
 where
     S: Stream + Unpin,
 {
-    std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
+    core::future::poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
 }
 
 pub async fn spawn(
@@ -634,7 +632,7 @@ pub async fn spawn(
                 signal = async {
                     match owner_changes.as_mut() {
                         Some(stream) => next_stream_item(stream).await,
-                        None => std::future::pending().await,
+                        None => core::future::pending().await,
                     }
                 } => {
                     if let Some(msg) = signal

@@ -7,11 +7,11 @@
 
 #[cfg(windows)]
 mod win_bridge {
-    use std::io;
-    use std::net::{
+    use core::net::{
         Ipv4Addr,
         SocketAddr,
     };
+    use std::io;
 
     use tokio::io::copy_bidirectional;
     use tokio::net::TcpStream;

@@ -1,7 +1,7 @@
+use core::time::Duration;
 use std::fs;
 use std::path::Path;
 use std::time::{
-    Duration,
     SystemTime,
     UNIX_EPOCH,
 };

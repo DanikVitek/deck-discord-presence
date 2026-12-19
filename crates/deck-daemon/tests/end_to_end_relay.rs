@@ -1,5 +1,5 @@
+use core::time::Duration;
 use std::sync::Arc;
-use std::time::Duration;
 
 use deck_discord_deck::config::DeckConfig;
 use deck_discord_deck::ipc_listener::{
