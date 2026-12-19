@@ -28,7 +28,8 @@ export const PairingSection: FC<PairingSectionProps> = ({
   const [scanning, setScanning] = useState(false);
   const [pairing, setPairing] = useState(false);
   const [pcs, setPcs] = useState<DiscoveredPc[]>([]);
-  const [selectedPc, setSelectedPc] = useState<DiscoveredPc | null>(null);
+  const [selectedPcId, setSelectedPcId] = useState<string | null>(null);
+  const selectedPc = pcs.find((pc) => pc.pc_id === selectedPcId) ?? null;
   const [pin, setPin] = useState("");
   const [showManual, setShowManual] = useState(false);
   const [manualHost, setManualHost] = useState(state.config.pc_host ?? "");
@@ -41,7 +42,13 @@ export const PairingSection: FC<PairingSectionProps> = ({
       const found = await discoverPcs();
       setPcs(found);
       if (found.length === 1) {
-        setSelectedPc(found[0]);
+        if (selectedPcId !== found[0].pc_id) {
+          setPin("");
+        }
+        setSelectedPcId(found[0].pc_id);
+      } else if (!found.some((pc) => pc.pc_id === selectedPcId)) {
+        setSelectedPcId(null);
+        setPin("");
       }
       toaster.toast({
         title: "LAN Scan Complete",
@@ -65,8 +72,9 @@ export const PairingSection: FC<PairingSectionProps> = ({
     try {
       const next = await pairPc(selectedPc.ip, selectedPc.tcp_port, pin);
       onStateChange(next);
+      setPcs([]);
+      setSelectedPcId(null);
       setPin("");
-      setSelectedPc(null);
       toaster.toast({
         title: "Paired",
         body: `Connected to ${next.config.pc_hostname ?? selectedPc.hostname}.`,
@@ -94,7 +102,11 @@ export const PairingSection: FC<PairingSectionProps> = ({
     try {
       const next = await connectManual(manualHost.trim(), portNum, manualToken.trim());
       onStateChange(next);
+      setPcs([]);
+      setSelectedPcId(null);
+      setPin("");
       setManualToken("");
+      setShowManual(false);
       toaster.toast({ title: "Manual Config Saved", body: `Host: ${manualHost}` });
     } catch (err) {
       toaster.toast({ title: "Connection Failed", body: String(err) });
@@ -126,7 +138,12 @@ export const PairingSection: FC<PairingSectionProps> = ({
           <ButtonItem
             layout="below"
             description={`${pc.ip}:${pc.tcp_port} • ${pc.os}${pc.pairing_open ? " • Pairing Open" : ""}`}
-            onClick={() => setSelectedPc(pc)}
+            onClick={() => {
+              if (selectedPcId !== pc.pc_id) {
+                setPin("");
+              }
+              setSelectedPcId(pc.pc_id);
+            }}
           >
             {selectedPc?.pc_id === pc.pc_id ? `✓ ${pc.hostname}` : pc.hostname}
           </ButtonItem>
@@ -138,6 +155,11 @@ export const PairingSection: FC<PairingSectionProps> = ({
           <PanelSectionRow>
             <TextField
               label={`6-Digit PIN for ${selectedPc.hostname}`}
+              description={
+                !selectedPc.pairing_open
+                  ? "Open a pairing window on the PC first."
+                  : undefined
+              }
               value={pin}
               onChange={(e) => setPin(e.target.value)}
             />
