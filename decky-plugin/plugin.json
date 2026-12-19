@@ -1,5 +1,4 @@
 {
-  "$schema": "https://decky.xyz/schema/plugin.json",
   "name": "Discord Presence Relay",
   "author": "DanikVitek",
   "flags": [],
