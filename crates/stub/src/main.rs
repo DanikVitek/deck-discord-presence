@@ -6,8 +6,10 @@
 //! `executables[].arguments` required by Discord's detectable database appear
 //! verbatim in `/proc/<pid>/cmdline` (Linux) or the Win32 command line.
 
-use std::env;
-use std::thread;
+use std::{
+    env,
+    thread,
+};
 
 fn main() {
     let _ignored_args = env::args_os().count();
