@@ -1,0 +1,11 @@
+packages:
+  - "."
+
+overrides:
+  rollup: "^4.71.1"
+  typescript: "^6.0.3"
+
+peerDependencyRules:
+  ignoreMissing:
+    - react
+    - react-dom

@@ -4,6 +4,10 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+overrides:
+  rollup: ^4.71.1
+  typescript: ^6.0.3
+
 importers:
 
   .:
@@ -31,11 +35,11 @@ importers:
         specifier: ^19.3.0
         version: 19.3.0(@types/react@19.3.4)
       rollup:
-        specifier: ^4.53.3
+        specifier: ^4.71.1
         version: 4.71.1
       typescript:
-        specifier: ^5.6.2
-        version: 5.9.3
+        specifier: ^6.0.3
+        version: 6.0.3
 
 packages:
 
@@ -75,7 +79,7 @@ packages:
     resolution: {integrity: sha512-2BJcolt43MY+y5Tz47djHkodCC3c1VKVrBDKpVqHKpQ9z9S158kCCqB8NF6/gzxLdNlYW9abB3Ibh+kOWLp8KQ==}
     engines: {node: '>=16.0.0 || 14 >= 14.17'}
     peerDependencies:
-      rollup: ^2.68.0||^3.0.0||^4.0.0
+      rollup: ^4.71.1
     peerDependenciesMeta:
       rollup:
         optional: true
@@ -84,7 +88,7 @@ packages:
     resolution: {integrity: sha512-ymyK4zCru6N7F2rbdjb6EbI0IcaF747OjYfT31zCsPMtBjMTTQ+HkYeepKIHWz+7QO+/pj8eWujfQoLMVIADVA==}
     engines: {node: '>=14.0.0'}
     peerDependencies:
-      rollup: ^1.20.0||^2.0.0||^3.0.0||^4.0.0||^5.0.0
+      rollup: ^4.71.1
     peerDependenciesMeta:
       rollup:
         optional: true
@@ -93,7 +97,7 @@ packages:
     resolution: {integrity: sha512-tgg6b91pAybXHJQMAAwW9VuWBO6Thi+q7BCNARLwSqlmsHz0XYURtGvh/AuwSADXSI4h/2uHbs7s4FzlZDGSGA==}
     engines: {node: '>=14.0.0'}
     peerDependencies:
-      rollup: ^2.78.0||^3.0.0||^4.0.0
+      rollup: ^4.71.1
     peerDependenciesMeta:
       rollup:
         optional: true
@@ -102,7 +106,7 @@ packages:
     resolution: {integrity: sha512-PqxSfuorkHz/SPpyngLyg5GCEkOcee9M1bkxiVDr41Pd61mqP1PLOoDPbpl44SB2mQGKwV/In74gqQmGITOhEQ==}
     engines: {node: '>=14.0.0'}
     peerDependencies:
-      rollup: ^1.20.0||^2.0.0||^3.0.0||^4.0.0
+      rollup: ^4.71.1
     peerDependenciesMeta:
       rollup:
         optional: true
@@ -111,9 +115,9 @@ packages:
     resolution: {integrity: sha512-R92yOmIACgYdJ7dJ97p4K69I8gg6IEHt8M7dUBxN3W6nrO8uUxX5ixl0yU/N3aZTi8WhPuICvOHXQvF6FaykAA==}
     engines: {node: '>=14.0.0'}
     peerDependencies:
-      rollup: ^2.14.0||^3.0.0||^4.0.0
+      rollup: ^4.71.1
       tslib: '*'
-      typescript: '>=3.7.0'
+      typescript: ^6.0.3
     peerDependenciesMeta:
       rollup:
         optional: true
@@ -124,7 +128,7 @@ packages:
     resolution: {integrity: sha512-UlITTvTz384lAedpWucinI8jncqZ8tTf4CqupMVwu5NAoLYkugx4qQuw6WhST2gYKjg5UKiklmg32imWF2bX8Q==}
     engines: {node: '>=14.0.0'}
     peerDependencies:
-      rollup: ^1.20.0||^2.0.0||^3.0.0||^4.0.0||^5.0.0
+      rollup: ^4.71.1
     peerDependenciesMeta:
       rollup:
         optional: true
@@ -589,17 +593,17 @@ packages:
     resolution: {integrity: sha512-REKtDKWvjZlbrWpPvM9X/fadCs3E9I9ge27AK8G0e4bXwSLeABAAwtjiI1u3ihqZxk6mJeB2IVeSbH4DtOcw7A==}
     engines: {node: '>=10'}
     peerDependencies:
-      rollup: '*'
+      rollup: ^4.71.1
 
   rollup-plugin-external-globals@0.11.0:
     resolution: {integrity: sha512-LR+sH2WkgWMPxsA5o5rT7uW7BeWXSeygLe60QQi9qoN/ufaCuHDaVOIbndIkqDPnZt/wZugJh5DCzkZFdSWlLQ==}
     peerDependencies:
-      rollup: ^2.25.0 || ^3.3.0 || ^4.1.4
+      rollup: ^4.71.1
 
   rollup-plugin-import-assets@1.1.1:
     resolution: {integrity: sha512-u5zJwOjguTf2N+wETq2weNKGvNkuVc1UX/fPgg215p5xPvGOaI6/BTc024E9brvFjSQTfIYqgvwogQdipknu1g==}
     peerDependencies:
-      rollup: '>=1.9.0'
+      rollup: ^4.71.1
 
   rollup-pluginutils@2.8.2:
     resolution: {integrity: sha512-EEp9NhnUkwY8aif6bxgovPHMoMoNr2FulJziTndpt5H9RdwC47GSGuII9XxpSdzVGM0GWrNPHV6ie1LTNJPaLQ==}
@@ -655,8 +659,8 @@ packages:
   tslib@2.9.1:
     resolution: {integrity: sha512-a4Ux9VKuIMHsOS7ENbEq6hK2ZGYIT27Rtl0E4eD9KqwxhKiQeMZE/9xb3IdYwWaSOyIBQLExhQgXDTYoiCxnWA==}
 
-  typescript@5.9.3:
-    resolution: {integrity: sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==}
+  typescript@6.0.3:
+    resolution: {integrity: sha512-y2TvuxSZPDyQakkFRPZHKFm+KKVqIisdg9/CZwm9ftvKXLP8NRWj38/ODjNbr43SsoXqNuAisEf1GdCxqWcdBw==}
     engines: {node: '>=14.17'}
     hasBin: true
 
@@ -691,14 +695,14 @@ snapshots:
       '@rollup/plugin-json': 6.2.0(rollup@4.71.1)
       '@rollup/plugin-node-resolve': 15.3.1(rollup@4.71.1)
       '@rollup/plugin-replace': 5.0.7(rollup@4.71.1)
-      '@rollup/plugin-typescript': 11.1.6(rollup@4.71.1)(tslib@2.9.1)(typescript@5.9.3)
+      '@rollup/plugin-typescript': 11.1.6(rollup@4.71.1)(tslib@2.9.1)(typescript@6.0.3)
       merge-anything: 6.0.9
       rollup: 4.71.1
       rollup-plugin-delete: 2.2.0(rollup@4.71.1)
       rollup-plugin-external-globals: 0.11.0(rollup@4.71.1)
       rollup-plugin-import-assets: 1.1.1(rollup@4.71.1)
       tslib: 2.9.1
-      typescript: 5.9.3
+      typescript: 6.0.3
 
   '@decky/ui@5.0.4': {}
 
@@ -762,11 +766,11 @@ snapshots:
     optionalDependencies:
       rollup: 4.71.1
 
-  '@rollup/plugin-typescript@11.1.6(rollup@4.71.1)(tslib@2.9.1)(typescript@5.9.3)':
+  '@rollup/plugin-typescript@11.1.6(rollup@4.71.1)(tslib@2.9.1)(typescript@6.0.3)':
     dependencies:
       '@rollup/pluginutils': 5.6.1(rollup@4.71.1)
       resolve: 1.22.14
-      typescript: 5.9.3
+      typescript: 6.0.3
     optionalDependencies:
       rollup: 4.71.1
       tslib: 2.9.1
@@ -1240,7 +1244,7 @@ snapshots:
 
   tslib@2.9.1: {}
 
-  typescript@5.9.3: {}
+  typescript@6.0.3: {}
 
   url-join@4.0.1: {}
 
