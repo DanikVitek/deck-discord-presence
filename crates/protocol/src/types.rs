@@ -98,7 +98,7 @@ impl fmt::Display for OsKind {
 /// Metadata describing a game currently running on the Steam Deck.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameInfo {
-    /// Steam AppID when detected from Steam env vars or manifests.
+    /// Steam `AppID` when detected from Steam env vars or manifests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_id: Option<SteamAppId>,
     /// Human-readable game title (from `appmanifest`, `shortcuts.vdf`, or exe fallback).

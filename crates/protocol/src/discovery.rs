@@ -62,7 +62,10 @@ mod tests {
     fn round_trip_probe_and_announce() {
         let probe = DiscoverPacket::probe();
         let encoded = probe.encode().expect("encode probe");
-        assert_eq!(DiscoverPacket::decode(&encoded).expect("decode probe"), probe);
+        assert_eq!(
+            DiscoverPacket::decode(&encoded).expect("decode probe"),
+            probe
+        );
 
         let announce = DiscoverPacket::Announce {
             magic: DISCOVERY_MAGIC.to_owned(),

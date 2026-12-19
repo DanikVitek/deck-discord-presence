@@ -50,10 +50,12 @@ impl Frame {
 }
 
 /// Reads a single frame from `reader`, returning `Ok(None)` on clean EOF at a frame boundary.
-pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Frame>, ProtocolError> {
+pub async fn read_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<Frame>, ProtocolError> {
     let mut len_buf = [0_u8; 4];
     match reader.read_exact(&mut len_buf).await {
-        Ok(_) => {},
+        Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(err) => return Err(err.into()),
     }
@@ -80,7 +82,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<F
             let channel = read_channel_id(&body)?;
             let payload = body[4..].to_vec();
             Frame::IpcData { channel, payload }
-        },
+        }
         other => return Err(ProtocolError::UnknownFrameTag(other)),
     };
 
