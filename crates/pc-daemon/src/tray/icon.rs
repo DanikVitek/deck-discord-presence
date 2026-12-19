@@ -53,7 +53,7 @@ pub fn rgba_icon(kind: TrayIconKind) -> Vec<u8> {
     pixels
 }
 
-/// Generates a 32×32 circular badge icon in ARGB32 network byte order (used by `ksni`).
+/// Generates a 32×32 circular badge icon in ARGB32 network byte order (used by Linux SNI tray).
 #[must_use]
 #[allow(dead_code)]
 pub fn argb_icon(kind: TrayIconKind) -> Vec<u8> {

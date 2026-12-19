@@ -31,7 +31,7 @@ tracing-subscriber.workspace = true
 reqwest = { workspace = true, features = ["rustls"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ksni.workspace = true
+zbus.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 reqwest = { workspace = true, features = ["native-tls"] }
