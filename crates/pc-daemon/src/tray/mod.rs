@@ -111,6 +111,13 @@ pub fn send_pin_notification(pin: &str, minutes: u64) {
 /// Spawns the platform system tray icon if supported and a desktop session is available.
 ///
 /// Failures (e.g., running headless over SSH) are logged as warnings and never abort the daemon.
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        clippy::unused_async,
+        reason = "Linux tray backend requires async D-Bus initialization"
+    )
+)]
 pub async fn spawn_tray(
     state: Arc<DaemonState>,
     actions_tx: mpsc::Sender<TrayAction>,
@@ -124,7 +131,7 @@ pub async fn spawn_tray(
     }
     #[cfg(target_os = "windows")]
     {
-        if let Err(err) = windows::spawn(state, actions_tx, shutdown) {
+        if let Err(err) = windows::spawn(&state, actions_tx, shutdown) {
             warn!(error = %err, "system tray unavailable; continuing headless");
         }
     }

@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::thread;
 
 use anyhow::{
@@ -41,7 +40,7 @@ use crate::tray::{
 };
 
 pub fn spawn(
-    state: Arc<DaemonState>,
+    state: &DaemonState,
     actions_tx: mpsc::Sender<TrayAction>,
     shutdown: CancellationToken,
 ) -> Result<()> {

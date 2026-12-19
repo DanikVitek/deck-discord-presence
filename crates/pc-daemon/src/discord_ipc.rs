@@ -25,6 +25,14 @@ struct IpcStream(tokio::net::windows::named_pipe::NamedPipeClient);
 
 impl LocalDiscordIpc {
     /// Connects to the local Discord IPC socket (Linux) or named pipe (Windows).
+    #[cfg_attr(
+        not(unix),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "Unix domain socket connect is async"
+        )
+    )]
     pub async fn connect(override_path: Option<&Path>) -> Result<Self> {
         #[cfg(unix)]
         {
@@ -32,7 +40,7 @@ impl LocalDiscordIpc {
         }
         #[cfg(windows)]
         {
-            connect_windows(override_path).await
+            connect_windows(override_path)
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -42,6 +50,7 @@ impl LocalDiscordIpc {
     }
 
     /// Splits the IPC connection into owned read and write halves.
+    #[must_use]
     pub fn into_split(
         self,
     ) -> (
@@ -103,7 +112,7 @@ async fn connect_unix(override_path: Option<&Path>) -> Result<LocalDiscordIpc> {
 }
 
 #[cfg(windows)]
-async fn connect_windows(override_path: Option<&Path>) -> Result<LocalDiscordIpc> {
+fn connect_windows(override_path: Option<&Path>) -> Result<LocalDiscordIpc> {
     let mut candidates = Vec::new();
     if let Some(custom) = override_path {
         candidates.push(custom.to_string_lossy().into_owned());
