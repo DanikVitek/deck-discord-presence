@@ -79,6 +79,20 @@ pub fn format_pin(pin: &str) -> String {
     }
 }
 
+/// Formats the pairing menu item label showing either the active countdown PIN or open prompt.
+#[must_use]
+pub fn format_pairing_label(snapshot: &StatusSnapshot) -> String {
+    if let Some(ref pin) = snapshot.pairing_pin {
+        format!(
+            "Pairing PIN: {} ({}s left)",
+            format_pin(pin),
+            snapshot.pairing_secs_left
+        )
+    } else {
+        "Open Pairing Window (5 min)".to_owned()
+    }
+}
+
 /// Best-effort desktop notification showing the newly opened pairing PIN.
 pub fn send_pin_notification(pin: &str, minutes: u64) {
     let body = format!(

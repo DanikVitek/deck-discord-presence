@@ -1,5 +1,8 @@
 //! Procedural 32×32 tray icons reflecting daemon connection and activity state.
 
+/// Side length (in pixels) of the generated square tray icon.
+pub const ICON_SIZE: u16 = 32;
+
 /// Visual state represented by the system tray icon color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayIconKind {
@@ -22,22 +25,24 @@ impl TrayIconKind {
     }
 }
 
-/// Generates a 32×32 circular badge icon in RGBA byte order (used on Windows).
+/// Generates a square circular badge icon in RGBA byte order (used on Windows).
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 #[must_use]
 pub fn rgba_icon(kind: TrayIconKind) -> Vec<u8> {
-    let size: i32 = 32;
+    let size = i32::from(ICON_SIZE);
+    let half = size / 2;
+    let dim = usize::from(ICON_SIZE);
     let (r, g, b) = kind.color();
-    let mut pixels = Vec::with_capacity(32 * 32 * 4);
+    let mut pixels = Vec::with_capacity(dim * dim * 4);
     for y in 0..size {
         for x in 0..size {
-            let dx = x - 16;
-            let dy = y - 16;
+            let dx = x - half;
+            let dy = y - half;
             let dist_sq = dx * dx + dy * dy;
             if dist_sq <= 196 {
                 // Inner white controller dot emblem
-                let inner = (x - 12).pow(2) + (y - 16).pow(2) <= 9
-                    || (x - 20).pow(2) + (y - 16).pow(2) <= 9;
+                let inner = (x - (half - 4)).pow(2) + (y - half).pow(2) <= 9
+                    || (x - (half + 4)).pow(2) + (y - half).pow(2) <= 9;
                 if inner {
                     pixels.extend_from_slice(&[255, 255, 255, 255]);
                 } else {

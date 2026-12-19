@@ -28,11 +28,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::state::DaemonState;
-use crate::tray::icon::rgba_icon;
+use crate::tray::icon::{
+    ICON_SIZE,
+    rgba_icon,
+};
 use crate::tray::{
     TrayAction,
     format_detail_line,
-    format_pin,
+    format_pairing_label,
     format_status_line,
     icon_kind_for,
 };
@@ -51,7 +54,7 @@ pub fn spawn(
             let menu = Menu::new();
             let status_item = MenuItem::new(format_status_line(&initial), false, None);
             let detail_item = MenuItem::new(format_detail_line(&initial), false, None);
-            let pair_item = MenuItem::new("Open Pairing Window (5 min)", true, None);
+            let pair_item = MenuItem::new(format_pairing_label(&initial), true, None);
             let refresh_item = MenuItem::new("Refresh Discord Games DB", true, None);
             let autostart_item =
                 CheckMenuItem::new("Auto-Start on Login", true, initial.autostart_enabled, None);
@@ -66,8 +69,12 @@ pub fn spawn(
             menu.append(&PredefinedMenuItem::separator())?;
             menu.append(&quit_item)?;
 
-            let icon = Icon::from_rgba(rgba_icon(icon_kind_for(&initial)), 32, 32)
-                .map_err(|err| anyhow!("failed creating tray icon: {err}"))?;
+            let icon = Icon::from_rgba(
+                rgba_icon(icon_kind_for(&initial)),
+                u32::from(ICON_SIZE),
+                u32::from(ICON_SIZE),
+            )
+            .map_err(|err| anyhow!("failed creating tray icon: {err}"))?;
             let tray = TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
                 .with_tooltip(format_status_line(&initial))
@@ -97,20 +104,14 @@ pub fn spawn(
                     let snap = rx.borrow_and_update().clone();
                     status_item.set_text(format_status_line(&snap));
                     detail_item.set_text(format_detail_line(&snap));
-                    let pair_text = if let Some(ref pin) = snap.pairing_pin {
-                        format!(
-                            "Pairing PIN: {} ({}s left)",
-                            format_pin(pin),
-                            snap.pairing_secs_left
-                        )
-                    } else {
-                        "Open Pairing Window (5 min)".to_owned()
-                    };
-                    pair_item.set_text(pair_text);
+                    pair_item.set_text(format_pairing_label(&snap));
                     autostart_item.set_checked(snap.autostart_enabled);
                     let _ = tray.set_tooltip(Some(format_status_line(&snap)));
-                    if let Ok(next_icon) = Icon::from_rgba(rgba_icon(icon_kind_for(&snap)), 32, 32)
-                    {
+                    if let Ok(next_icon) = Icon::from_rgba(
+                        rgba_icon(icon_kind_for(&snap)),
+                        u32::from(ICON_SIZE),
+                        u32::from(ICON_SIZE),
+                    ) {
                         let _ = tray.set_icon(Some(next_icon));
                     }
                 }
