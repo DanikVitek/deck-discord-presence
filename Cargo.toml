@@ -51,6 +51,8 @@ missing_debug_implementations = "warn"
 
 [workspace.lints.clippy]
 disallowed_types = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
 correctness = { level = "deny", priority = -1 }
 suspicious = { level = "deny", priority = -1 }
 style = { level = "warn", priority = -1 }
