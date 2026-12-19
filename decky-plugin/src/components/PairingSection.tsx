@@ -47,7 +47,9 @@ export const PairingSection: FC<PairingSectionProps> = ({
         title: "LAN Scan Complete",
         body:
           found.length > 0
-            ? `Found ${found.length} PC(s).`
+            ? found.length === 1
+              ? "Found 1 PC."
+              : `Found ${found.length} PCs.`
             : "No PC daemons responded on UDP 48720.",
       });
     } catch (err) {
@@ -176,7 +178,21 @@ export const PairingSection: FC<PairingSectionProps> = ({
           </PanelSectionRow>
           <PanelSectionRow>
             <TextField
-              label="Auth Token (from `config show-token`)"
+              label="Auth Token"
+              description={
+                <>
+                  From{" "}
+                  <code
+                    style={{
+                      padding: "1px 4px",
+                      borderRadius: "3px",
+                      background: "rgba(255, 255, 255, 0.1)",
+                    }}
+                  >
+                    deck-discord-pc config show-token
+                  </code>
+                </>
+              }
               value={manualToken}
               onChange={(e) => setManualToken(e.target.value)}
             />
