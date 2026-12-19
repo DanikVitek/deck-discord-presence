@@ -1,0 +1,16 @@
+[package]
+name = "deck-discord-pipe-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "deck-discord-pipe-bridge"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true
