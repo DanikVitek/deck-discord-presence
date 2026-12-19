@@ -1,6 +1,7 @@
 {
   "languages": {
     "Python": {
+      "hard_tabs": true,
       "language_servers": ["basedpyright", "ruff", "!pyright", "!pylsp"],
       "formatter": [
         { "code_action": "source.organizeImports.ruff" },
