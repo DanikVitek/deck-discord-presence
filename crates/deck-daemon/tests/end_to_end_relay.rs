@@ -16,6 +16,7 @@ use deck_discord_deck::state::{
 };
 use deck_discord_pc::config::StubMode;
 use deck_discord_pc::detectable::DetectableDb;
+use deck_discord_pc::rpc_presence::RpcPresenceManager;
 use deck_discord_pc::server::{
     ServerContext,
     run_tcp_listener,
@@ -121,6 +122,7 @@ async fn end_to_end_pairing_stub_and_ipc_relay() {
         state: Arc::clone(&pc_state),
         db: Arc::new(RwLock::new(db)),
         stub_manager: Arc::clone(&stub_manager),
+        rpc_presence: Arc::new(tokio::sync::Mutex::new(RpcPresenceManager::new())),
         custom_mappings: HashMap::new(),
         discord_ipc_override: Some(mock_discord_sock),
         heartbeat_timeout: Duration::from_secs(10),
@@ -260,4 +262,216 @@ async fn end_to_end_pairing_stub_and_ipc_relay() {
     let _ = ipc_task.await;
     let _ = pc_task.await;
     let _ = echo_task.await;
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "integration test helper asserting mock Discord IPC writes"
+)]
+async fn write_mock_discord_packet<W>(writer: &mut W, opcode: u32, payload: &[u8])
+where
+    W: AsyncWriteExt + Unpin,
+{
+    let len = u32::try_from(payload.len()).expect("payload fits in u32");
+    let mut header = [0_u8; 8];
+    header[..4].copy_from_slice(&opcode.to_le_bytes());
+    header[4..].copy_from_slice(&len.to_le_bytes());
+    writer.write_all(&header).await.expect("write header");
+    writer.write_all(payload).await.expect("write payload");
+    writer.flush().await.expect("flush packet");
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "integration test helper asserting mock Discord IPC reads"
+)]
+async fn read_mock_discord_packet<R>(reader: &mut R) -> (u32, serde_json::Value)
+where
+    R: AsyncReadExt + Unpin,
+{
+    let mut header = [0_u8; 8];
+    reader.read_exact(&mut header).await.expect("read header");
+    let opcode = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let len = usize::try_from(u32::from_le_bytes([
+        header[4], header[5], header[6], header[7],
+    ]))
+    .expect("len fits in usize");
+    let mut payload = vec![0_u8; len];
+    reader.read_exact(&mut payload).await.expect("read payload");
+    let json = serde_json::from_slice(&payload).expect("parse json");
+    (opcode, json)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end test covering pairing, empty-executable RPC fallback, and clear on stop"
+)]
+#[tokio::test]
+async fn end_to_end_rpc_fallback_for_empty_executables() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let mock_discord_sock = tmp.path().join("pc-discord-ipc-0");
+    let mock_listener = UnixListener::bind(&mock_discord_sock).expect("bind mock discord ipc");
+    let rpc_server = tokio::spawn(async move {
+        let (stream, _) = mock_listener.accept().await.expect("accept rpc client");
+        let (mut reader, mut writer) = tokio::io::split(stream);
+
+        let (op, hs) = read_mock_discord_packet(&mut reader).await;
+        assert_eq!(op, 0);
+        assert_eq!(hs["client_id"], "1428172026623037490");
+        let ready = serde_json::to_vec(&serde_json::json!({ "cmd": "DISPATCH", "evt": "READY" }))
+            .expect("encode ready");
+        write_mock_discord_packet(&mut writer, 1, &ready).await;
+
+        let (op, set_cmd) = read_mock_discord_packet(&mut reader).await;
+        assert_eq!(op, 1);
+        assert_eq!(set_cmd["cmd"], "SET_ACTIVITY");
+        assert!(set_cmd["args"]["activity"]["timestamps"]["start"].is_u64());
+        let nonce = set_cmd["nonce"].as_str().expect("nonce").to_owned();
+        let ack = serde_json::to_vec(&serde_json::json!({ "cmd": "SET_ACTIVITY", "nonce": nonce }))
+            .expect("encode ack");
+        write_mock_discord_packet(&mut writer, 1, &ack).await;
+
+        let (clear_op, clear_cmd) = read_mock_discord_packet(&mut reader).await;
+        assert_eq!(clear_op, 1);
+        assert_eq!(clear_cmd["cmd"], "SET_ACTIVITY");
+        assert!(clear_cmd["args"].get("activity").is_none());
+    });
+
+    let db_json = r#"[
+        {
+            "id": "1428172026623037490",
+            "name": "Esoteric Ebb",
+            "aliases": [],
+            "executables": [],
+            "third_party_skus": [
+                { "distributor": "steam", "id": "2057760" }
+            ]
+        }
+    ]"#;
+    let db = DetectableDb::from_json_bytes(db_json.as_bytes()).expect("parse db");
+    let pc_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind pc tcp");
+    let pc_port = pc_listener.local_addr().expect("pc addr").port();
+
+    let pc_state = DaemonState::new(
+        "pc-test".to_owned(),
+        "test-pc".to_owned(),
+        pc_port,
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+        db.len(),
+        false,
+    );
+    let pin = pc_state.open_pairing_window(Duration::from_secs(60));
+    let pc_ctx = Arc::new(ServerContext {
+        state: Arc::clone(&pc_state),
+        db: Arc::new(RwLock::new(db)),
+        stub_manager: Arc::new(Mutex::new(StubManager::new(
+            tmp.path().join("stubs"),
+            StubMode::Isolated,
+            None,
+        ))),
+        rpc_presence: Arc::new(tokio::sync::Mutex::new(RpcPresenceManager::new())),
+        custom_mappings: HashMap::new(),
+        discord_ipc_override: Some(mock_discord_sock),
+        heartbeat_timeout: Duration::from_secs(10),
+        cache_dir: tmp.path().to_path_buf(),
+    });
+    let shutdown = CancellationToken::new();
+    let pc_task = tokio::spawn(run_tcp_listener(
+        pc_listener,
+        pc_ctx,
+        shutdown.child_token(),
+    ));
+
+    let paired = pair_with_pc("127.0.0.1", pc_port, &pin, "Steam Deck Test")
+        .await
+        .expect("pair with pc");
+
+    let deck_cfg = DeckConfig {
+        enabled: true,
+        stub_relay_enabled: true,
+        ipc_tunnel_enabled: false,
+        proton_auto_bridge: false,
+        pc_host: Some("127.0.0.1".to_owned()),
+        pc_port,
+        auth_token: Some(paired.auth_token),
+        device_name: "Steam Deck Test".to_owned(),
+        ipc_bridge_port: 0,
+        ..DeckConfig::default()
+    };
+    let deck_state = DeckState::new(&deck_cfg, String::new(), false);
+    let registry = IpcRegistry::new();
+    let (to_lan_tx, to_lan_rx) = mpsc::channel::<Frame>(64);
+    let lan_task = tokio::spawn(run_connection_loop(
+        deck_cfg,
+        Arc::clone(&deck_state),
+        registry,
+        to_lan_rx,
+        shutdown.child_token(),
+    ));
+
+    let mut rx = deck_state.subscribe();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if rx.borrow().connection_state == ConnectionState::Connected {
+                break;
+            }
+            rx.changed().await.expect("state watch open");
+        }
+    })
+    .await
+    .expect("connected to pc");
+
+    let game = GameInfo {
+        app_id: Some(SteamAppId(2_057_760)),
+        name: "Esoteric Ebb".to_owned(),
+        install_dir: Some("Esoteric Ebb".to_owned()),
+        exe_path: "Z:\\steamapps\\common\\Esoteric Ebb\\Esoteric Ebb.exe".to_owned(),
+        exe_name: "Esoteric Ebb.exe".to_owned(),
+        is_proton: true,
+        is_non_steam: false,
+        launch_args: vec![],
+    };
+    to_lan_tx
+        .send(Frame::client_message(&ClientMessage::GameStarted(game)).expect("encode start"))
+        .await
+        .expect("send start");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if rx.borrow().pc_rpc_fallback_active {
+                break;
+            }
+            rx.changed().await.expect("state watch open");
+        }
+    })
+    .await
+    .expect("pc rpc fallback started");
+    let snap = deck_state.snapshot();
+    assert!(!snap.pc_stub_running);
+    assert_eq!(snap.pc_matched_game.as_deref(), Some("Esoteric Ebb"));
+
+    to_lan_tx
+        .send(Frame::client_message(&ClientMessage::GameStopped).expect("encode stop"))
+        .await
+        .expect("send stop");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !rx.borrow().pc_rpc_fallback_active {
+                break;
+            }
+            rx.changed().await.expect("state watch open");
+        }
+    })
+    .await
+    .expect("pc rpc fallback stopped");
+
+    tokio::time::timeout(Duration::from_secs(5), rpc_server)
+        .await
+        .expect("rpc server timed out")
+        .expect("rpc server panicked");
+
+    shutdown.cancel();
+    let _ = lan_task.await;
+    let _ = pc_task.await;
 }

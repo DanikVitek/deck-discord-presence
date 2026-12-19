@@ -31,6 +31,7 @@ use deck_discord_pc::control::{
 };
 use deck_discord_pc::detectable::DetectableDb;
 use deck_discord_pc::discovery::run_discovery_responder;
+use deck_discord_pc::rpc_presence::RpcPresenceManager;
 use deck_discord_pc::server::{
     ServerContext,
     run_tcp_server,
@@ -280,6 +281,7 @@ async fn run_daemon(
         config.stub_mode.clone(),
         config.stub_binary_override.clone(),
     )));
+    let rpc_presence = Arc::new(tokio::sync::Mutex::new(RpcPresenceManager::new()));
 
     let bind_ip: IpAddr = config
         .bind_addr
@@ -292,6 +294,7 @@ async fn run_daemon(
         state: Arc::clone(&state),
         db: Arc::clone(&db),
         stub_manager: Arc::clone(&stub_manager),
+        rpc_presence: Arc::clone(&rpc_presence),
         custom_mappings: config.custom_mappings.clone(),
         discord_ipc_override: config.discord_ipc_override.clone(),
         heartbeat_timeout: Duration::from_secs(config.heartbeat_timeout_secs),
@@ -411,6 +414,7 @@ async fn run_daemon(
 
     shutdown.cancel();
     stub_manager.lock().stop_stub();
+    rpc_presence.lock().await.stop().await;
     let _ = server_task.await;
     let _ = control_task.await;
     if let Some(task) = discovery_task {

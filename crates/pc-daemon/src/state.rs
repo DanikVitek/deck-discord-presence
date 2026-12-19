@@ -31,6 +31,10 @@ pub struct DaemonIdentity {
 
 /// Snapshot of daemon state shared with the system tray, control socket, and Deck.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent status flags serialized for tray, CLI, and Deck protocol snapshots"
+)]
 pub struct StatusSnapshot {
     pub pc_hostname: String,
     pub deck_connected: bool,
@@ -40,6 +44,7 @@ pub struct StatusSnapshot {
     pub discord_app_id: Option<DiscordAppId>,
     pub stub_path: Option<String>,
     pub stub_running: bool,
+    pub rpc_fallback_active: bool,
     pub ipc_active_channels: u32,
     pub detectable_db_count: usize,
     pub pairing_pin: Option<String>,
@@ -56,6 +61,7 @@ impl StatusSnapshot {
             discord_app_id: self.discord_app_id.clone(),
             stub_path: self.stub_path.clone(),
             stub_running: self.stub_running,
+            rpc_fallback_active: self.rpc_fallback_active,
             ipc_active_channels: self.ipc_active_channels,
             detectable_db_count: self.detectable_db_count,
         }
@@ -194,6 +200,7 @@ impl DaemonState {
             inner.snapshot.discord_app_id = None;
             inner.snapshot.stub_path = None;
             inner.snapshot.stub_running = false;
+            inner.snapshot.rpc_fallback_active = false;
             inner.snapshot.ipc_active_channels = 0;
             Self::sync_pairing_fields(&mut inner);
             inner.snapshot.clone()

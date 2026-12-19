@@ -312,6 +312,7 @@ fn spawn_workers(
         state.update(|s| {
             s.connection_state = ConnectionState::Disabled;
             s.pc_stub_running = false;
+            s.pc_rpc_fallback_active = false;
             s.pc_ipc_active_channels = 0;
         });
         return WorkerHandles {
@@ -494,6 +495,7 @@ impl DaemonRuntime {
             s.pc_discord_app_id = None;
             s.pc_stub_path = None;
             s.pc_stub_running = false;
+            s.pc_rpc_fallback_active = false;
             s.pc_ipc_active_channels = 0;
         });
         self.state_reply(id)

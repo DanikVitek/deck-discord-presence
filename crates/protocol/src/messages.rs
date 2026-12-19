@@ -68,6 +68,8 @@ pub enum ServerMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stub_path: Option<String>,
         stub_running: bool,
+        #[serde(default)]
+        rpc_fallback_active: bool,
         ipc_active_channels: u32,
         detectable_db_count: usize,
     },
@@ -102,6 +104,7 @@ mod tests {
             discord_app_id: Some(DiscordAppId("12345".to_owned())),
             stub_path: Some("/tmp/stubs/ELDEN RING/Game/eldenring.exe".to_owned()),
             stub_running: true,
+            rpc_fallback_active: false,
             ipc_active_channels: 1,
             detectable_db_count: 15_000,
         };

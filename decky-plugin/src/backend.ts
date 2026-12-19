@@ -59,6 +59,7 @@ export interface DeckStateSnapshot {
   pc_discord_app_id?: string;
   pc_stub_path?: string;
   pc_stub_running: boolean;
+  pc_rpc_fallback_active: boolean;
   pc_ipc_active_channels: number;
   pc_detectable_db_count: number;
   local_ipc_clients: number;

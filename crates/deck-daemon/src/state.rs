@@ -38,6 +38,7 @@ pub struct DeckStateSnapshot {
     pub pc_discord_app_id: Option<DiscordAppId>,
     pub pc_stub_path: Option<String>,
     pub pc_stub_running: bool,
+    pub pc_rpc_fallback_active: bool,
     pub pc_ipc_active_channels: u32,
     pub pc_detectable_db_count: usize,
     pub local_ipc_clients: u32,
@@ -153,6 +154,7 @@ impl DeckState {
             discord_app_id,
             stub_path,
             stub_running,
+            rpc_fallback_active,
             ipc_active_channels,
             detectable_db_count,
         } = status
@@ -162,6 +164,7 @@ impl DeckState {
                 s.pc_discord_app_id = discord_app_id;
                 s.pc_stub_path = stub_path;
                 s.pc_stub_running = stub_running;
+                s.pc_rpc_fallback_active = rpc_fallback_active;
                 s.pc_ipc_active_channels = ipc_active_channels;
                 s.pc_detectable_db_count = detectable_db_count;
             });

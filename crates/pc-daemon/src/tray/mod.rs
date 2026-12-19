@@ -39,7 +39,10 @@ pub enum TrayAction {
 pub const fn icon_kind_for(snapshot: &StatusSnapshot) -> TrayIconKind {
     if snapshot.pairing_pin.is_some() {
         TrayIconKind::PairingOpen
-    } else if snapshot.stub_running || snapshot.deck_game_name.is_some() {
+    } else if snapshot.stub_running
+        || snapshot.rpc_fallback_active
+        || snapshot.deck_game_name.is_some()
+    {
         TrayIconKind::GameActive
     } else if snapshot.deck_connected {
         TrayIconKind::Connected
@@ -62,16 +65,18 @@ pub fn format_status_line(snapshot: &StatusSnapshot) -> String {
     }
 }
 
-/// Formats the secondary detail line describing active stub and SDK IPC channels.
+/// Formats the secondary detail line describing active game relay and SDK IPC channels.
 #[must_use]
 pub fn format_detail_line(snapshot: &StatusSnapshot) -> String {
-    let stub = if snapshot.stub_running {
-        "active"
+    let activity = if snapshot.stub_running {
+        "stub"
+    } else if snapshot.rpc_fallback_active {
+        "RPC"
     } else {
         "idle"
     };
     format!(
-        "Stub: {stub} | SDK IPC: {} | DB: {}",
+        "Activity: {activity} | SDK IPC: {} | DB: {}",
         snapshot.ipc_active_channels, snapshot.detectable_db_count
     )
 }

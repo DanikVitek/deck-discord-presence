@@ -99,8 +99,14 @@ impl StubManager {
 
         self.stop_stub();
 
+        let Some(ref raw_rel_path) = matched.relative_exe_path else {
+            anyhow::bail!(
+                "matched game `{}` has no executable path for stub launching",
+                matched.name
+            );
+        };
         let stub_src = self.locate_stub_binary()?;
-        let rel_path = sanitize_relative_path(&matched.relative_exe_path)?;
+        let rel_path = sanitize_relative_path(raw_rel_path)?;
         let (target_path, stop_root, created_manifest) = self.prepare_target(&rel_path, game)?;
 
         if let Some(parent) = target_path.parent() {
@@ -368,7 +374,7 @@ mod tests {
         let matched = MatchedGame {
             discord_app_id: None,
             name: "Test Game".to_owned(),
-            relative_exe_path: "testdir/testgame.exe".to_owned(),
+            relative_exe_path: Some("testdir/testgame.exe".to_owned()),
             arguments: Some("--mode=stub".to_owned()),
             match_source: MatchSource::CustomMapping,
         };

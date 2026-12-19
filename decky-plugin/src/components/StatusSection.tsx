@@ -35,11 +35,13 @@ export const StatusSection: FC<StatusSectionProps> = ({ state }) => {
     ? `${state.active_game.name} ${state.active_game.is_proton ? "[Proton]" : "[Native]"}`
     : "Idle";
 
-  const stubLabel = state.pc_stub_running
-    ? state.pc_matched_game ?? "Running"
-    : state.active_game
-      ? "Unmatched"
-      : "Idle";
+  const activityLabel = state.pc_stub_running
+    ? `${state.pc_matched_game ?? "Running"} (Stub)`
+    : state.pc_rpc_fallback_active
+      ? `${state.pc_matched_game ?? "Running"} (RPC)`
+      : state.active_game
+        ? "Unmatched"
+        : "Idle";
 
   return (
     <PanelSection title="Relay Status">
@@ -60,14 +62,14 @@ export const StatusSection: FC<StatusSectionProps> = ({ state }) => {
       </PanelSectionRow>
       <PanelSectionRow>
         <Field
-          label="PC Stub Process"
+          label="Discord Activity"
           description={
             state.pc_discord_app_id
               ? `App ID: ${state.pc_discord_app_id}`
               : undefined
           }
         >
-          {stubLabel}
+          {activityLabel}
         </Field>
       </PanelSectionRow>
       <PanelSectionRow>

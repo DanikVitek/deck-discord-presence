@@ -44,6 +44,7 @@ use tracing::{
 use crate::config::CustomGameMapping;
 use crate::detectable::DetectableDb;
 use crate::discord_ipc::LocalDiscordIpc;
+use crate::rpc_presence::RpcPresenceManager;
 use crate::state::DaemonState;
 use crate::stub_manager::StubManager;
 
@@ -56,6 +57,7 @@ pub struct ServerContext {
     pub state: Arc<DaemonState>,
     pub db: Arc<RwLock<DetectableDb>>,
     pub stub_manager: Arc<Mutex<StubManager>>,
+    pub rpc_presence: Arc<tokio::sync::Mutex<RpcPresenceManager>>,
     pub custom_mappings: HashMap<String, CustomGameMapping>,
     pub discord_ipc_override: Option<PathBuf>,
     pub heartbeat_timeout: Duration,
@@ -86,6 +88,7 @@ pub async fn run_tcp_listener(
         tokio::select! {
             () = shutdown.cancelled() => {
                 ctx.stub_manager.lock().stop_stub();
+                ctx.rpc_presence.lock().await.stop().await;
                 return Ok(());
             },
             accepted = listener.accept() => {
@@ -255,7 +258,7 @@ async fn handle_connection(
                         match msg {
                             ClientMessage::GameStarted(game) | ClientMessage::GameHeartbeat(game) => {
                                 last_heartbeat = Some(Instant::now());
-                                apply_active_game(&ctx, &game, &out_tx).await;
+                                apply_active_game(&ctx, &game, !ipc_channels.is_empty(), &out_tx).await;
                             },
                             ClientMessage::GameStopped => {
                                 last_heartbeat = None;
@@ -291,7 +294,9 @@ async fn handle_connection(
                             shutdown.child_token(),
                         ).await {
                             ipc_channels.insert(channel, tx);
+                            ctx.rpc_presence.lock().await.pause_for_sdk_ipc().await;
                             ctx.state.update_snapshot(|s| {
+                                s.rpc_fallback_active = false;
                                 s.ipc_active_channels = u32::try_from(ipc_channels.len()).unwrap_or(u32::MAX);
                             });
                             push_status(&ctx, &out_tx).await;
@@ -320,6 +325,7 @@ async fn handle_connection(
     ipc_channels.clear();
     if ctx.state.end_session(session_id) {
         ctx.stub_manager.lock().stop_stub();
+        ctx.rpc_presence.lock().await.stop().await;
     }
     drop(out_tx);
     let _ = writer_task.await;
@@ -340,14 +346,24 @@ async fn remove_ipc_channel(
     }
 }
 
-async fn apply_active_game(ctx: &ServerContext, game: &GameInfo, out_tx: &mpsc::Sender<Frame>) {
+async fn apply_active_game(
+    ctx: &ServerContext,
+    game: &GameInfo,
+    has_sdk_ipc: bool,
+    out_tx: &mpsc::Sender<Frame>,
+) {
     let matched = {
         let db = ctx.db.read();
         db.resolve_game(game, OsKind::current(), &ctx.custom_mappings)
     };
 
-    let (matched_name, discord_app_id, stub_path, stub_running) =
-        if let Some(matched_game) = matched {
+    let (matched_name, discord_app_id, stub_path, stub_running, rpc_fallback_active) = if let Some(
+        matched_game,
+    ) =
+        matched
+    {
+        if matched_game.relative_exe_path.is_some() {
+            ctx.rpc_presence.lock().await.stop().await;
             let start_result = ctx.stub_manager.lock().start_stub(&matched_game, game);
             match start_result {
                 Ok(path) => (
@@ -355,6 +371,7 @@ async fn apply_active_game(ctx: &ServerContext, game: &GameInfo, out_tx: &mpsc::
                     matched_game.discord_app_id,
                     Some(path.display().to_string()),
                     true,
+                    false,
                 ),
                 Err(err) => {
                     warn!(error = %err, game = %matched_game.name, "failed to launch stub process");
@@ -363,13 +380,56 @@ async fn apply_active_game(ctx: &ServerContext, game: &GameInfo, out_tx: &mpsc::
                         matched_game.discord_app_id,
                         None,
                         false,
+                        false,
                     )
                 }
             }
+        } else if let Some(ref app_id) = matched_game.discord_app_id {
+            ctx.stub_manager.lock().stop_stub();
+            let rpc_active = if has_sdk_ipc {
+                ctx.rpc_presence.lock().await.pause_for_sdk_ipc().await;
+                false
+            } else {
+                match ctx
+                    .rpc_presence
+                    .lock()
+                    .await
+                    .ensure_active(
+                        app_id,
+                        &matched_game.name,
+                        ctx.discord_ipc_override.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(()) => true,
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            game = %matched_game.name,
+                            discord_app_id = %app_id,
+                            "failed to start fallback Discord IPC activity"
+                        );
+                        false
+                    }
+                }
+            };
+            (
+                Some(matched_game.name),
+                matched_game.discord_app_id,
+                None,
+                false,
+                rpc_active,
+            )
         } else {
             ctx.stub_manager.lock().stop_stub();
-            (None, None, None, false)
-        };
+            ctx.rpc_presence.lock().await.stop().await;
+            (Some(matched_game.name), None, None, false, false)
+        }
+    } else {
+        ctx.stub_manager.lock().stop_stub();
+        ctx.rpc_presence.lock().await.stop().await;
+        (None, None, None, false, false)
+    };
 
     ctx.state.update_snapshot(|s| {
         s.deck_game_name = Some(game.name.clone());
@@ -377,18 +437,21 @@ async fn apply_active_game(ctx: &ServerContext, game: &GameInfo, out_tx: &mpsc::
         s.discord_app_id = discord_app_id;
         s.stub_path = stub_path;
         s.stub_running = stub_running;
+        s.rpc_fallback_active = rpc_fallback_active;
     });
     push_status(ctx, out_tx).await;
 }
 
 async fn stop_active_game(ctx: &ServerContext, out_tx: &mpsc::Sender<Frame>) {
     ctx.stub_manager.lock().stop_stub();
+    ctx.rpc_presence.lock().await.stop().await;
     ctx.state.update_snapshot(|s| {
         s.deck_game_name = None;
         s.matched_game = None;
         s.discord_app_id = None;
         s.stub_path = None;
         s.stub_running = false;
+        s.rpc_fallback_active = false;
     });
     push_status(ctx, out_tx).await;
 }

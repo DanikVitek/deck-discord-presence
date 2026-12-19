@@ -12,6 +12,7 @@ pub mod control;
 pub mod detectable;
 pub mod discord_ipc;
 pub mod discovery;
+pub mod rpc_presence;
 pub mod server;
 pub mod state;
 pub mod stub_manager;
@@ -26,6 +27,7 @@ pub use detectable::{
     DetectableDb,
     MatchedGame,
 };
+pub use rpc_presence::RpcPresenceManager;
 pub use state::{
     DaemonState,
     StatusSnapshot,

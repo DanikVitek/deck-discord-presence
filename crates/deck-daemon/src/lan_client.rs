@@ -225,6 +225,7 @@ pub async fn run_connection_loop(
                     s.connection_state = ConnectionState::Disconnected;
                     s.last_error = Some(err.to_string());
                     s.pc_stub_running = false;
+                    s.pc_rpc_fallback_active = false;
                     s.pc_ipc_active_channels = 0;
                 });
             }
