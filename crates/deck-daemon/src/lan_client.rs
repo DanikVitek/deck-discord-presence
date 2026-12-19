@@ -42,6 +42,29 @@ use crate::state::{
     DeckState,
 };
 
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct SessionTarget<'a> {
+    host: &'a str,
+    port: u16,
+    token: &'a str,
+    device_name: &'a str,
+}
+
+async fn read_server_control<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    stage: &str,
+) -> Result<ServerMessage> {
+    let frame = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(reader))
+        .await
+        .with_context(|| format!("timed out waiting for {stage}"))??
+        .with_context(|| format!("PC closed connection before {stage}"))?;
+    let Frame::Control(raw) = frame else {
+        bail!("expected control frame for {stage}");
+    };
+    Ok(serde_json::from_slice(&raw)?)
+}
+
 /// A PC daemon discovered via UDP LAN broadcast.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredPc {
@@ -127,15 +150,9 @@ pub async fn pair_with_pc(
     let _ = stream.set_nodelay(true);
     let (mut reader, mut writer) = stream.into_split();
 
-    let hello_frame = read_frame(&mut reader)
-        .await?
-        .context("PC closed connection before handshake")?;
-    let Frame::Control(raw_hello) = hello_frame else {
-        bail!("unexpected non-control handshake frame from PC");
-    };
     let ServerMessage::Hello {
         pc_hostname, pc_os, ..
-    } = serde_json::from_slice(&raw_hello)?
+    } = read_server_control(&mut reader, "Hello").await?
     else {
         bail!("expected Hello message from PC");
     };
@@ -146,13 +163,7 @@ pub async fn pair_with_pc(
     };
     write_frame(&mut writer, &Frame::client_message(&req)?).await?;
 
-    let result_frame = read_frame(&mut reader)
-        .await?
-        .context("PC closed connection before PairResult")?;
-    let Frame::Control(raw_res) = result_frame else {
-        bail!("unexpected non-control frame for PairResult");
-    };
-    match serde_json::from_slice::<ServerMessage>(&raw_res)? {
+    match read_server_control(&mut reader, "PairResult").await? {
         ServerMessage::PairResult {
             ok: true,
             auth_token: Some(auth_token),
@@ -198,18 +209,13 @@ pub async fn run_connection_loop(
             s.connection_state = ConnectionState::Connecting;
         });
 
-        match run_single_session(
-            &host,
-            config.pc_port,
-            &token,
-            &config.device_name,
-            &state,
-            &registry,
-            &mut outgoing_rx,
-            &shutdown,
-        )
-        .await
-        {
+        let target = SessionTarget {
+            host: &host,
+            port: config.pc_port,
+            token: &token,
+            device_name: &config.device_name,
+        };
+        match run_single_session(&target, &state, &registry, &mut outgoing_rx, &shutdown).await {
             Ok(()) => {
                 backoff_secs = 1;
             }
@@ -241,21 +247,14 @@ pub async fn run_connection_loop(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal session helper passing borrowed config fields and shared handles"
-)]
 async fn run_single_session(
-    host: &str,
-    port: u16,
-    token: &str,
-    device_name: &str,
+    target: &SessionTarget<'_>,
     state: &Arc<DeckState>,
     registry: &Arc<IpcRegistry>,
     outgoing_rx: &mut mpsc::Receiver<Frame>,
     shutdown: &CancellationToken,
 ) -> Result<()> {
-    let addr = format!("{host}:{port}");
+    let addr = format!("{}:{}", target.host, target.port);
     let stream = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(&addr))
         .await
         .with_context(|| format!("timed out connecting to {addr}"))?
@@ -263,36 +262,24 @@ async fn run_single_session(
     let _ = stream.set_nodelay(true);
     let (mut reader, mut writer) = stream.into_split();
 
-    let hello_frame = read_frame(&mut reader)
-        .await?
-        .context("PC closed connection before Hello")?;
-    let Frame::Control(raw_hello) = hello_frame else {
-        bail!("expected control frame for Hello");
-    };
     let ServerMessage::Hello {
         nonce_hex,
         pc_hostname,
         pc_os,
         ..
-    } = serde_json::from_slice(&raw_hello)?
+    } = read_server_control(&mut reader, "Hello").await?
     else {
         bail!("expected Hello message");
     };
 
-    let response_hmac_hex = auth::compute_auth_hmac_hex(token, &nonce_hex)?;
+    let response_hmac_hex = auth::compute_auth_hmac_hex(target.token, &nonce_hex)?;
     let auth_msg = ClientMessage::AuthResponse {
-        device_name: device_name.to_owned(),
+        device_name: target.device_name.to_owned(),
         response_hmac_hex,
     };
     write_frame(&mut writer, &Frame::client_message(&auth_msg)?).await?;
 
-    let auth_reply = read_frame(&mut reader)
-        .await?
-        .context("PC closed connection before AuthResult")?;
-    let Frame::Control(raw_reply) = auth_reply else {
-        bail!("expected control frame for AuthResult");
-    };
-    match serde_json::from_slice::<ServerMessage>(&raw_reply)? {
+    match read_server_control(&mut reader, "AuthResult").await? {
         ServerMessage::AuthResult { ok: true, .. } => {}
         ServerMessage::AuthResult { error, .. } => {
             bail!(
@@ -343,9 +330,7 @@ async fn run_single_session(
                 };
                 match frame {
                     Frame::Control(raw) => {
-                        if let Ok(msg) = serde_json::from_slice::<ServerMessage>(&raw)
-                            && matches!(msg, ServerMessage::PcStatus { .. })
-                        {
+                        if let Ok(msg) = serde_json::from_slice::<ServerMessage>(&raw) {
                             state.apply_pc_status(msg);
                         }
                     },

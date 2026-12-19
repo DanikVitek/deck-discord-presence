@@ -114,22 +114,21 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let project_dirs =
+        directories::ProjectDirs::from("dev", "deck-discord-presence", "deck-discord-presence");
     let settings_dir = cli.settings_dir.unwrap_or_else(|| {
-        directories::ProjectDirs::from("dev", "deck-discord-presence", "deck-discord-presence")
-            .map_or_else(
-                || PathBuf::from(".config/deck-discord-presence"),
-                |d| d.config_dir().to_path_buf(),
-            )
+        project_dirs.as_ref().map_or_else(
+            || PathBuf::from(".config/deck-discord-presence"),
+            |d| d.config_dir().to_path_buf(),
+        )
     });
-    let data_dir =
-        directories::ProjectDirs::from("dev", "deck-discord-presence", "deck-discord-presence")
-            .map_or_else(
-                || settings_dir.clone(),
-                |d| d.data_local_dir().to_path_buf(),
-            );
+    let data_dir = project_dirs.as_ref().map_or_else(
+        || settings_dir.clone(),
+        |d| d.data_local_dir().to_path_buf(),
+    );
     let _ = cli.log_dir;
 
-    let mut config = DeckConfig::load_or_create(&settings_dir)?;
+    let config = DeckConfig::load_or_create(&settings_dir)?;
     let bridge_mgr = Arc::new(Mutex::new(ProtonBridgeManager::new(
         cli.plugin_dir.as_deref(),
         &data_dir,
@@ -149,7 +148,7 @@ async fn main() -> Result<()> {
     let (to_lan_tx, mut to_lan_rx) = mpsc::channel::<Frame>(256);
     let (conn_out_tx, conn_out_rx) = mpsc::channel::<Frame>(256);
 
-    // Wait: swap forwarding so workers restart cleanly when config changes.
+    // Indirection channel so LAN/IPC workers can restart cleanly when config changes.
     let forward_tx = Arc::new(Mutex::new(Some(conn_out_tx)));
     let forward_ref = Arc::clone(&forward_tx);
     let forward_shutdown = shutdown.child_token();
@@ -161,14 +160,14 @@ async fn main() -> Result<()> {
                     let Some(frame) = frame else { break };
                     let target = forward_ref.lock().clone();
                     if let Some(tx) = target {
-                        let _ = tx.try_send(frame);
+                        let _ = tx.send(frame).await;
                     }
                 },
             }
         }
     });
 
-    let mut workers = spawn_workers(
+    let workers = spawn_workers(
         &config,
         &state,
         &registry,
@@ -178,24 +177,33 @@ async fn main() -> Result<()> {
         &shutdown,
     );
 
+    let mut runtime = DaemonRuntime {
+        config,
+        settings_dir,
+        state,
+        registry,
+        unix_socket_path,
+        to_lan_tx,
+        forward_tx,
+        bridge_mgr,
+        workers,
+        shutdown,
+    };
+
     // Spawn /proc watcher loop (Option 2 + Proton auto-bridge trigger).
-    let watcher_state = Arc::clone(&state);
-    let watcher_tx = to_lan_tx.clone();
-    let watcher_bridge = Arc::clone(&bridge_mgr);
-    let watcher_shutdown = shutdown.child_token();
     let watcher_task = tokio::spawn(run_proc_watcher_loop(
-        watcher_state,
-        watcher_tx,
-        watcher_bridge,
-        watcher_shutdown,
+        Arc::clone(&runtime.state),
+        runtime.to_lan_tx.clone(),
+        Arc::clone(&runtime.bridge_mgr),
+        runtime.shutdown.child_token(),
     ));
 
     // Spawn stdout NDJSON writer for Decky supervisor.
     let (stdout_tx, mut stdout_rx) = mpsc::channel::<RpcOutbound>(64);
     if !cli.standalone {
-        let mut state_rx = state.subscribe();
+        let mut state_rx = runtime.state.subscribe();
         let event_tx = stdout_tx.clone();
-        let event_shutdown = shutdown.child_token();
+        let event_shutdown = runtime.shutdown.child_token();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -213,7 +221,7 @@ async fn main() -> Result<()> {
             }
         });
 
-        let writer_shutdown = shutdown.child_token();
+        let writer_shutdown = runtime.shutdown.child_token();
         tokio::spawn(async move {
             let mut stdout = tokio::io::stdout();
             loop {
@@ -254,20 +262,7 @@ async fn main() -> Result<()> {
                         continue;
                     };
                     let should_quit = req.method == "shutdown";
-                    let reply = handle_rpc(
-                        req,
-                        &mut config,
-                        &settings_dir,
-                        &state,
-                        &registry,
-                        &unix_socket_path,
-                        &to_lan_tx,
-                        &forward_tx,
-                        &bridge_mgr,
-                        &mut workers,
-                        &shutdown,
-                    )
-                    .await;
+                    let reply = runtime.handle_rpc(req).await;
                     let _ = stdout_tx.send(reply).await;
                     if should_quit {
                         break;
@@ -277,9 +272,9 @@ async fn main() -> Result<()> {
         }
     }
 
-    shutdown.cancel();
-    workers.cancel_and_wait().await;
-    bridge_mgr.lock().stop();
+    runtime.shutdown.cancel();
+    runtime.workers.cancel_and_wait().await;
+    runtime.bridge_mgr.lock().stop();
     let _ = watcher_task.await;
     Ok(())
 }
@@ -369,241 +364,186 @@ fn spawn_workers(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "central RPC method dispatcher mutating daemon config and workers"
-)]
-async fn handle_rpc(
-    req: RpcRequest,
-    config: &mut DeckConfig,
-    settings_dir: &Path,
-    state: &Arc<DeckState>,
-    registry: &Arc<IpcRegistry>,
-    unix_socket_path: &Path,
-    to_lan_tx: &mpsc::Sender<Frame>,
-    forward_tx: &Arc<Mutex<Option<mpsc::Sender<Frame>>>>,
-    bridge_mgr: &Arc<Mutex<ProtonBridgeManager>>,
-    workers: &mut WorkerHandles,
-    parent_shutdown: &CancellationToken,
-) -> RpcOutbound {
-    match req.method.as_str() {
-        "get_state" => match serde_json::to_value(state.snapshot()) {
-            Ok(v) => RpcOutbound::ok(req.id, v),
-            Err(err) => RpcOutbound::err(req.id, err.to_string()),
-        },
-        "discover_pcs" => match discover_pcs(config.discovery_port, Duration::from_secs(3)).await {
-            Ok(pcs) => match serde_json::to_value(pcs) {
-                Ok(v) => RpcOutbound::ok(req.id, v),
-                Err(err) => RpcOutbound::err(req.id, err.to_string()),
-            },
-            Err(err) => RpcOutbound::err(req.id, err.to_string()),
-        },
-        "pair_pc" => {
-            let params: PairParams = match serde_json::from_value(req.params) {
-                Ok(p) => p,
-                Err(err) => return RpcOutbound::err(req.id, err.to_string()),
-            };
-            match pair_with_pc(&params.host, params.port, &params.pin, &config.device_name).await {
-                Ok(paired) => {
-                    config.pc_host = Some(params.host);
-                    config.pc_port = params.port;
-                    config.pc_hostname = Some(paired.pc_hostname);
-                    config.pc_os = Some(paired.pc_os);
-                    config.auth_token = Some(paired.auth_token);
-                    config.enabled = true;
-                    if let Err(err) = config.save(settings_dir) {
-                        return RpcOutbound::err(req.id, err.to_string());
-                    }
-                    restart_workers(
-                        config,
-                        state,
-                        registry,
-                        unix_socket_path,
-                        to_lan_tx,
-                        forward_tx,
-                        workers,
-                        parent_shutdown,
-                    )
-                    .await;
-                    match serde_json::to_value(state.snapshot()) {
-                        Ok(v) => RpcOutbound::ok(req.id, v),
-                        Err(err) => RpcOutbound::err(req.id, err.to_string()),
-                    }
-                }
-                Err(err) => RpcOutbound::err(req.id, err.to_string()),
-            }
-        }
-        "connect_manual" => {
-            let params: ManualConnectParams = match serde_json::from_value(req.params) {
-                Ok(p) => p,
-                Err(err) => return RpcOutbound::err(req.id, err.to_string()),
-            };
-            config.pc_host = Some(params.host);
-            config.pc_port = params.port;
-            config.auth_token = Some(params.token);
-            config.enabled = true;
-            if let Err(err) = config.save(settings_dir) {
-                return RpcOutbound::err(req.id, err.to_string());
-            }
-            restart_workers(
-                config,
-                state,
-                registry,
-                unix_socket_path,
-                to_lan_tx,
-                forward_tx,
-                workers,
-                parent_shutdown,
-            )
-            .await;
-            match serde_json::to_value(state.snapshot()) {
-                Ok(v) => RpcOutbound::ok(req.id, v),
-                Err(err) => RpcOutbound::err(req.id, err.to_string()),
-            }
-        }
-        "unpair_pc" => {
-            config.pc_host = None;
-            config.pc_hostname = None;
-            config.pc_os = None;
-            config.auth_token = None;
-            if let Err(err) = config.save(settings_dir) {
-                return RpcOutbound::err(req.id, err.to_string());
-            }
-            let _ = to_lan_tx
-                .send(
-                    Frame::client_message(&ClientMessage::GameStopped)
-                        .unwrap_or(Frame::Control(Vec::new())),
-                )
-                .await;
-            restart_workers(
-                config,
-                state,
-                registry,
-                unix_socket_path,
-                to_lan_tx,
-                forward_tx,
-                workers,
-                parent_shutdown,
-            )
-            .await;
-            state.update(|s| {
-                s.pc_matched_game = None;
-                s.pc_discord_app_id = None;
-                s.pc_stub_path = None;
-                s.pc_stub_running = false;
-                s.pc_ipc_active_channels = 0;
-            });
-            match serde_json::to_value(state.snapshot()) {
-                Ok(v) => RpcOutbound::ok(req.id, v),
-                Err(err) => RpcOutbound::err(req.id, err.to_string()),
-            }
-        }
-        "update_config" => {
-            let patch: ConfigPatch = match serde_json::from_value(req.params) {
-                Ok(p) => p,
-                Err(err) => return RpcOutbound::err(req.id, err.to_string()),
-            };
-            if let Some(v) = patch.enabled {
-                config.enabled = v;
-            }
-            if let Some(v) = patch.stub_relay_enabled {
-                config.stub_relay_enabled = v;
-            }
-            if let Some(v) = patch.ipc_tunnel_enabled {
-                config.ipc_tunnel_enabled = v;
-            }
-            if let Some(v) = patch.proton_auto_bridge {
-                config.proton_auto_bridge = v;
-            }
-            if let Some(v) = patch.poll_interval_ms {
-                config.poll_interval_ms = v;
-            }
-            if let Some(v) = patch.ipc_bridge_port {
-                config.ipc_bridge_port = v;
-            }
-            if let Some(v) = patch.device_name {
-                config.device_name = v;
-            }
-            config.sanitize();
-            if let Err(err) = config.save(settings_dir) {
-                return RpcOutbound::err(req.id, err.to_string());
-            }
-            let new_launch_opt = {
-                let mgr = bridge_mgr.lock();
-                mgr.update_port(config.ipc_bridge_port);
-                if config.proton_auto_bridge {
-                    mgr.launch_option_command()
-                } else {
-                    drop(mgr);
-                    bridge_mgr.lock().stop();
-                    bridge_mgr.lock().launch_option_command()
-                }
-            };
-            state.update(|s| {
-                s.config = ConfigView::from(&*config);
-                s.proton_launch_option = new_launch_opt;
-            });
-            restart_workers(
-                config,
-                state,
-                registry,
-                unix_socket_path,
-                to_lan_tx,
-                forward_tx,
-                workers,
-                parent_shutdown,
-            )
-            .await;
-            match serde_json::to_value(state.snapshot()) {
-                Ok(v) => RpcOutbound::ok(req.id, v),
-                Err(err) => RpcOutbound::err(req.id, err.to_string()),
-            }
-        }
-        "refresh_pc_db" => {
-            if let Ok(frame) = Frame::client_message(&ClientMessage::RefreshDetectableDb) {
-                let _ = to_lan_tx.send(frame).await;
-            }
-            RpcOutbound::ok(req.id, json!({ "requested": true }))
-        }
-        "get_launch_option_cmd" => {
-            let cmd = bridge_mgr.lock().launch_option_command();
-            RpcOutbound::ok(req.id, json!({ "command": cmd }))
-        }
-        "shutdown" => RpcOutbound::ok(req.id, json!({ "ok": true })),
-        other => RpcOutbound::err(req.id, format!("unknown method `{other}`")),
-    }
+struct DaemonRuntime {
+    config: DeckConfig,
+    settings_dir: PathBuf,
+    state: Arc<DeckState>,
+    registry: Arc<IpcRegistry>,
+    unix_socket_path: PathBuf,
+    to_lan_tx: mpsc::Sender<Frame>,
+    forward_tx: Arc<Mutex<Option<mpsc::Sender<Frame>>>>,
+    bridge_mgr: Arc<Mutex<ProtonBridgeManager>>,
+    workers: WorkerHandles,
+    shutdown: CancellationToken,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper coordinating worker restart across shared handles"
-)]
-async fn restart_workers(
-    config: &DeckConfig,
-    state: &Arc<DeckState>,
-    registry: &Arc<IpcRegistry>,
-    unix_socket_path: &Path,
-    to_lan_tx: &mpsc::Sender<Frame>,
-    forward_tx: &Arc<Mutex<Option<mpsc::Sender<Frame>>>>,
-    workers: &mut WorkerHandles,
-    parent_shutdown: &CancellationToken,
-) {
-    workers.cancel_and_wait().await;
-    let (new_tx, new_rx) = mpsc::channel::<Frame>(256);
-    *forward_tx.lock() = Some(new_tx);
-    state.update(|s| {
-        s.config = ConfigView::from(config);
-    });
-    *workers = spawn_workers(
-        config,
-        state,
-        registry,
-        unix_socket_path,
-        to_lan_tx,
-        new_rx,
-        parent_shutdown,
-    );
+impl DaemonRuntime {
+    fn state_reply(&self, id: u64) -> RpcOutbound {
+        match serde_json::to_value(self.state.snapshot()) {
+            Ok(v) => RpcOutbound::ok(id, v),
+            Err(err) => RpcOutbound::err(id, err.to_string()),
+        }
+    }
+
+    async fn restart_workers(&mut self) {
+        self.workers.cancel_and_wait().await;
+        let (new_tx, new_rx) = mpsc::channel::<Frame>(256);
+        *self.forward_tx.lock() = Some(new_tx);
+        self.state.update(|s| {
+            s.config = ConfigView::from(&self.config);
+        });
+        self.workers = spawn_workers(
+            &self.config,
+            &self.state,
+            &self.registry,
+            &self.unix_socket_path,
+            &self.to_lan_tx,
+            new_rx,
+            &self.shutdown,
+        );
+    }
+
+    async fn handle_rpc(&mut self, req: RpcRequest) -> RpcOutbound {
+        match req.method.as_str() {
+            "get_state" => self.state_reply(req.id),
+            "discover_pcs" => {
+                match discover_pcs(self.config.discovery_port, Duration::from_secs(3)).await {
+                    Ok(pcs) => match serde_json::to_value(pcs) {
+                        Ok(v) => RpcOutbound::ok(req.id, v),
+                        Err(err) => RpcOutbound::err(req.id, err.to_string()),
+                    },
+                    Err(err) => RpcOutbound::err(req.id, err.to_string()),
+                }
+            }
+            "pair_pc" => self.rpc_pair_pc(req.id, req.params).await,
+            "connect_manual" => self.rpc_connect_manual(req.id, req.params).await,
+            "unpair_pc" => self.rpc_unpair_pc(req.id).await,
+            "update_config" => self.rpc_update_config(req.id, req.params).await,
+            "refresh_pc_db" => {
+                if let Ok(frame) = Frame::client_message(&ClientMessage::RefreshDetectableDb) {
+                    let _ = self.to_lan_tx.send(frame).await;
+                }
+                RpcOutbound::ok(req.id, json!({ "requested": true }))
+            }
+            "get_launch_option_cmd" => {
+                let cmd = self.bridge_mgr.lock().launch_option_command();
+                RpcOutbound::ok(req.id, json!({ "command": cmd }))
+            }
+            "shutdown" => RpcOutbound::ok(req.id, json!({ "ok": true })),
+            other => RpcOutbound::err(req.id, format!("unknown method `{other}`")),
+        }
+    }
+
+    async fn rpc_pair_pc(&mut self, id: u64, params: serde_json::Value) -> RpcOutbound {
+        let params: PairParams = match serde_json::from_value(params) {
+            Ok(p) => p,
+            Err(err) => return RpcOutbound::err(id, err.to_string()),
+        };
+        match pair_with_pc(
+            &params.host,
+            params.port,
+            &params.pin,
+            &self.config.device_name,
+        )
+        .await
+        {
+            Ok(paired) => {
+                self.config.pc_host = Some(params.host);
+                self.config.pc_port = params.port;
+                self.config.pc_hostname = Some(paired.pc_hostname);
+                self.config.pc_os = Some(paired.pc_os);
+                self.config.auth_token = Some(paired.auth_token);
+                self.config.enabled = true;
+                if let Err(err) = self.config.save(&self.settings_dir) {
+                    return RpcOutbound::err(id, err.to_string());
+                }
+                self.restart_workers().await;
+                self.state_reply(id)
+            }
+            Err(err) => RpcOutbound::err(id, err.to_string()),
+        }
+    }
+
+    async fn rpc_connect_manual(&mut self, id: u64, params: serde_json::Value) -> RpcOutbound {
+        let params: ManualConnectParams = match serde_json::from_value(params) {
+            Ok(p) => p,
+            Err(err) => return RpcOutbound::err(id, err.to_string()),
+        };
+        self.config.pc_host = Some(params.host);
+        self.config.pc_port = params.port;
+        self.config.auth_token = Some(params.token);
+        self.config.enabled = true;
+        if let Err(err) = self.config.save(&self.settings_dir) {
+            return RpcOutbound::err(id, err.to_string());
+        }
+        self.restart_workers().await;
+        self.state_reply(id)
+    }
+
+    async fn rpc_unpair_pc(&mut self, id: u64) -> RpcOutbound {
+        self.config.pc_host = None;
+        self.config.pc_hostname = None;
+        self.config.pc_os = None;
+        self.config.auth_token = None;
+        if let Err(err) = self.config.save(&self.settings_dir) {
+            return RpcOutbound::err(id, err.to_string());
+        }
+        self.restart_workers().await;
+        self.state.update(|s| {
+            s.pc_matched_game = None;
+            s.pc_discord_app_id = None;
+            s.pc_stub_path = None;
+            s.pc_stub_running = false;
+            s.pc_ipc_active_channels = 0;
+        });
+        self.state_reply(id)
+    }
+
+    async fn rpc_update_config(&mut self, id: u64, params: serde_json::Value) -> RpcOutbound {
+        let patch: ConfigPatch = match serde_json::from_value(params) {
+            Ok(p) => p,
+            Err(err) => return RpcOutbound::err(id, err.to_string()),
+        };
+        if let Some(v) = patch.enabled {
+            self.config.enabled = v;
+        }
+        if let Some(v) = patch.stub_relay_enabled {
+            self.config.stub_relay_enabled = v;
+        }
+        if let Some(v) = patch.ipc_tunnel_enabled {
+            self.config.ipc_tunnel_enabled = v;
+        }
+        if let Some(v) = patch.proton_auto_bridge {
+            self.config.proton_auto_bridge = v;
+        }
+        if let Some(v) = patch.poll_interval_ms {
+            self.config.poll_interval_ms = v;
+        }
+        if let Some(v) = patch.ipc_bridge_port {
+            self.config.ipc_bridge_port = v;
+        }
+        if let Some(v) = patch.device_name {
+            self.config.device_name = v;
+        }
+        self.config.sanitize();
+        if let Err(err) = self.config.save(&self.settings_dir) {
+            return RpcOutbound::err(id, err.to_string());
+        }
+        let new_launch_opt = {
+            let mut mgr = self.bridge_mgr.lock();
+            mgr.update_port(self.config.ipc_bridge_port);
+            if !self.config.proton_auto_bridge {
+                mgr.stop();
+            }
+            mgr.launch_option_command()
+        };
+        self.state.update(|s| {
+            s.config = ConfigView::from(&self.config);
+            s.proton_launch_option = new_launch_opt;
+        });
+        self.restart_workers().await;
+        self.state_reply(id)
+    }
 }
 
 async fn run_proc_watcher_loop(

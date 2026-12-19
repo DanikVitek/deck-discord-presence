@@ -57,7 +57,13 @@ impl ProtonBridgeManager {
     /// the named pipe immediately on startup.
     #[must_use]
     pub fn launch_option_command(&self) -> String {
-        format!("{} %command%", self.helper_script_path.display())
+        let path_str = self.helper_script_path.to_string_lossy();
+        let formatted = if path_str.contains(|c: char| c.is_whitespace() || c == '\'') {
+            shell_single_quote(&path_str)
+        } else {
+            path_str.into_owned()
+        };
+        format!("{formatted} %command%")
     }
 
     /// Updates the helper script port if user changed `ipc_bridge_port`.
@@ -78,9 +84,10 @@ impl ProtonBridgeManager {
         }
         if self.active_pid == Some(detected.pid) {
             if let Some(child) = self.active_child.as_mut()
-                && matches!(child.try_wait(), Ok(None))
+                && !matches!(child.try_wait(), Ok(None))
             {
-                return;
+                let _ = child.wait();
+                self.active_child = None;
             }
             return;
         }
@@ -219,15 +226,20 @@ fn try_spawn_runinprefix(
     Ok(cmd.spawn()?)
 }
 
+fn shell_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
 fn write_helper_script(script_path: &Path, bridge_exe: &Path, bridge_port: u16) -> Result<()> {
     if let Some(parent) = script_path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let quoted_exe = shell_single_quote(&bridge_exe.to_string_lossy());
     let content = format!(
         "#!/usr/bin/env bash\n\
          set -u\n\
          export DECK_DISCORD_BRIDGE_PORT=\"${{DECK_DISCORD_BRIDGE_PORT:-{bridge_port}}}\"\n\
-         BRIDGE_EXE=\"{}\"\n\
+         BRIDGE_EXE={quoted_exe}\n\
          if [[ -n \"${{STEAM_COMPAT_DATA_PATH:-}}\" && -n \"${{STEAM_COMPAT_TOOL_PATHS:-}}\" && -f \"$BRIDGE_EXE\" ]]; then\n\
              PROTON_DIR=\"${{STEAM_COMPAT_TOOL_PATHS%%:*}}\"\n\
              if [[ -x \"$PROTON_DIR/proton\" ]]; then\n\
@@ -236,8 +248,7 @@ fn write_helper_script(script_path: &Path, bridge_exe: &Path, bridge_port: u16) 
                  trap 'kill \"$BRIDGE_PID\" 2>/dev/null || true' EXIT\n\
              fi\n\
          fi\n\
-         exec \"$@\"\n",
-        bridge_exe.display()
+         exec \"$@\"\n"
     );
     fs::write(script_path, content)?;
     fs::set_permissions(script_path, fs::Permissions::from_mode(0o755))?;

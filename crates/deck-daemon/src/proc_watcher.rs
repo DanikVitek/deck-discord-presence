@@ -12,7 +12,7 @@ use hashbrown::HashMap;
 
 use crate::steam::SteamLibraryIndex;
 
-/// Default Wine, Proton, and Steam helper binaries ignored during `/proc` scanning.
+/// Default Wine, Proton, and Steam helper binaries ignored by exact lowercase basename.
 const IGNORED_EXES: &[&str] = &[
     "wineserver",
     "wineboot.exe",
@@ -32,9 +32,7 @@ const IGNORED_EXES: &[&str] = &[
     "steam.exe",
     "steamwebhelper",
     "steamwebhelper.exe",
-    "steamlinuxruntime",
     "reaper",
-    "pressure-vessel",
     "srt-bwrap",
     "pv-adverb",
     "crashhandler",
@@ -42,14 +40,9 @@ const IGNORED_EXES: &[&str] = &[
     "deck-discord-pipe-bridge.exe",
     "winediscordipcbridge.exe",
     "iscriptevaluator.exe",
-    "vc_redist.x64.exe",
-    "vc_redist.x86.exe",
     "dxsetup.exe",
-    "dotnetfx",
     "unitycrashhandler64.exe",
     "unitycrashhandler32.exe",
-    "ue4prereqsetup_x64.exe",
-    "ueprereqsetup_x64.exe",
     "proton",
     "python",
     "python3",
@@ -58,6 +51,17 @@ const IGNORED_EXES: &[&str] = &[
     "dash",
     "env",
     "bwrap",
+];
+
+/// Versioned runtime/redistributable prefixes ignored during `/proc` scanning.
+const IGNORED_EXE_PREFIXES: &[&str] = &[
+    "steamlinuxruntime",
+    "pressure-vessel",
+    "dotnetfx",
+    "vc_redist.",
+    "python3.",
+    "ue4prereqsetup",
+    "ueprereqsetup",
 ];
 
 /// A game process detected on the Steam Deck, enriched with Proton metadata if applicable.
@@ -299,15 +303,18 @@ fn is_ignored_exe(exe_name: &str, extra_ignored: &[String]) -> bool {
     if lower.is_empty() {
         return true;
     }
-    if IGNORED_EXES
+    if IGNORED_EXES.contains(&lower.as_str()) {
+        return true;
+    }
+    if IGNORED_EXE_PREFIXES
         .iter()
-        .any(|ignored| lower == *ignored || lower.starts_with(ignored))
+        .any(|prefix| lower.starts_with(prefix))
     {
         return true;
     }
     extra_ignored
         .iter()
-        .any(|ignored| lower == ignored.to_ascii_lowercase())
+        .any(|ignored| lower.eq_ignore_ascii_case(ignored))
 }
 
 fn extract_basename(path: &str) -> String {
@@ -349,10 +356,11 @@ mod tests {
     #[test]
     fn classifies_proton_game_and_ignores_wine_helpers() {
         let mut steam_index = SteamLibraryIndex::default();
-        let _ = parse_app_manifest_acf(
+        let manifest = parse_app_manifest_acf(
             "\"AppState\" { \"appid\" \"1245620\" \"name\" \"ELDEN RING\" \"installdir\" \"ELDEN RING\" }",
-        );
-        let _ = &mut steam_index;
+        )
+        .expect("parse elden ring manifest");
+        steam_index.insert_manifest(manifest);
 
         let mut env = HashMap::new();
         env.insert("SteamAppId".to_owned(), "1245620".to_owned());
@@ -377,9 +385,62 @@ mod tests {
         assert_eq!(detected.pid, 200);
         assert!(detected.game.is_proton);
         assert_eq!(detected.game.app_id, Some(SteamAppId(1_245_620)));
+        assert_eq!(detected.game.name, "ELDEN RING");
         assert_eq!(detected.game.exe_name, "eldenring.exe");
         assert_eq!(detected.game.install_dir.as_deref(), Some("ELDEN RING"));
         assert_eq!(detected.game.launch_args, vec!["-fullscreen".to_owned()]);
+    }
+
+    #[test]
+    fn ignores_exact_helpers_without_matching_game_prefixes() {
+        let steam_index = SteamLibraryIndex::default();
+        let env = HashMap::new();
+
+        let sh_exe = Path::new("/home/deck/.local/share/Steam/steamapps/common/Tool/sh");
+        assert!(
+            classify_process(
+                10,
+                &[sh_exe.to_string_lossy().into_owned()],
+                Some(sh_exe),
+                &env,
+                &steam_index,
+                &[]
+            )
+            .is_none()
+        );
+        let env_exe = Path::new("/home/deck/.local/share/Steam/steamapps/common/Tool/env");
+        assert!(
+            classify_process(
+                11,
+                &[env_exe.to_string_lossy().into_owned()],
+                Some(env_exe),
+                &env,
+                &steam_index,
+                &[]
+            )
+            .is_none()
+        );
+
+        let shovel =
+            Path::new("/home/deck/.local/share/Steam/steamapps/common/Shovel Knight/shovelknight");
+        let detected_shovel = classify_process(
+            12,
+            &[shovel.to_string_lossy().into_owned()],
+            Some(shovel),
+            &env,
+            &steam_index,
+            &[],
+        )
+        .expect("detect shovelknight");
+        assert_eq!(detected_shovel.game.exe_name, "shovelknight");
+
+        let shadow = vec![
+            "Z:\\steamapps\\common\\Shadow of the Tomb Raider\\shadowofthetombraider.exe"
+                .to_owned(),
+        ];
+        let detected_shadow = classify_process(13, &shadow, None, &env, &steam_index, &[])
+            .expect("detect shadowofthetombraider.exe");
+        assert_eq!(detected_shadow.game.exe_name, "shadowofthetombraider.exe");
     }
 
     #[test]

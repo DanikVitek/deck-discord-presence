@@ -82,16 +82,20 @@ impl SteamLibraryIndex {
                         && let Ok(content) = fs::read_to_string(entry.path())
                         && let Some(manifest) = parse_app_manifest_acf(&content)
                     {
-                        index
-                            .by_install_dir
-                            .insert(manifest.install_dir.to_ascii_lowercase(), manifest.app_id);
-                        index.manifests.insert(manifest.app_id, manifest);
+                        index.insert_manifest(manifest);
                     }
                 }
             }
         }
 
         index
+    }
+
+    /// Inserts or replaces an app manifest in the index.
+    pub fn insert_manifest(&mut self, manifest: SteamAppManifest) {
+        self.by_install_dir
+            .insert(manifest.install_dir.to_ascii_lowercase(), manifest.app_id);
+        self.manifests.insert(manifest.app_id, manifest);
     }
 
     /// Looks up a manifest by [`SteamAppId`].
@@ -133,7 +137,7 @@ impl SteamLibraryIndex {
 #[must_use]
 pub fn parse_library_folders_vdf(content: &str) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    for (key, value) in parse_vdf_kv_pairs(content) {
+    for (_depth, key, value) in parse_vdf_kv_pairs(content) {
         if key.eq_ignore_ascii_case("path") && !value.trim().is_empty() {
             paths.push(PathBuf::from(value));
         }
@@ -148,7 +152,10 @@ pub fn parse_app_manifest_acf(content: &str) -> Option<SteamAppManifest> {
     let mut name: Option<String> = None;
     let mut install_dir: Option<String> = None;
 
-    for (key, value) in parse_vdf_kv_pairs(content) {
+    for (depth, key, value) in parse_vdf_kv_pairs(content) {
+        if depth != 1 {
+            continue;
+        }
         if key.eq_ignore_ascii_case("appid") {
             app_id = value.trim().parse::<u32>().ok().map(SteamAppId);
         } else if key.eq_ignore_ascii_case("name") {
@@ -239,13 +246,30 @@ fn read_c_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
     Some(String::from_utf8_lossy(slice).into_owned())
 }
 
-fn parse_vdf_kv_pairs(content: &str) -> Vec<(String, String)> {
+fn parse_vdf_kv_pairs(content: &str) -> Vec<(usize, String, String)> {
     let mut pairs = Vec::new();
-    for line in content.lines() {
-        let mut tokens = Vec::new();
-        let mut chars = line.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if ch == '"' {
+    let mut chars = content.chars().peekable();
+    let mut depth = 0_usize;
+    let mut pending_key: Option<String> = None;
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '/' if chars.peek() == Some(&'/') => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+            }
+            '{' => {
+                pending_key = None;
+                depth += 1;
+            }
+            '}' => {
+                pending_key = None;
+                depth = depth.saturating_sub(1);
+            }
+            '"' => {
                 let mut token = String::new();
                 while let Some(c) = chars.next() {
                     if c == '\\' {
@@ -258,11 +282,13 @@ fn parse_vdf_kv_pairs(content: &str) -> Vec<(String, String)> {
                         token.push(c);
                     }
                 }
-                tokens.push(token);
+                if let Some(key) = pending_key.take() {
+                    pairs.push((depth, key, token));
+                } else {
+                    pending_key = Some(token);
+                }
             }
-        }
-        if tokens.len() >= 2 {
-            pairs.push((tokens[0].clone(), tokens[1].clone()));
+            _ => {}
         }
     }
     pairs
@@ -301,11 +327,22 @@ mod tests {
             "appid" "1245620"
             "name" "ELDEN RING"
             "installdir" "ELDEN RING"
+            "Nested"
+            {
+                "name" "Should Not Override"
+            }
         }"#;
         let manifest = parse_app_manifest_acf(acf).expect("parse manifest");
         assert_eq!(manifest.app_id, SteamAppId(1_245_620));
         assert_eq!(manifest.name, "ELDEN RING");
         assert_eq!(manifest.install_dir, "ELDEN RING");
+
+        let single_line =
+            r#""AppState" { "appid" "620" "name" "Portal 2" "installdir" "Portal 2" }"#;
+        let parsed_single = parse_app_manifest_acf(single_line).expect("parse single-line acf");
+        assert_eq!(parsed_single.app_id, SteamAppId(620));
+        assert_eq!(parsed_single.name, "Portal 2");
+        assert_eq!(parsed_single.install_dir, "Portal 2");
     }
 
     #[test]

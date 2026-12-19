@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::{
@@ -10,6 +11,7 @@ use deck_discord_protocol::{
     DEFAULT_IPC_BRIDGE_PORT,
     DEFAULT_TCP_PORT,
     OsKind,
+    auth,
 };
 use serde::{
     Deserialize,
@@ -118,20 +120,57 @@ impl DeckConfig {
         Ok(cfg)
     }
 
-    /// Persists `settings.json` into `settings_dir` with owner-only permissions.
+    /// Persists `settings.json` atomically into `settings_dir` with owner-only permissions.
     pub fn save(&self, settings_dir: &Path) -> Result<()> {
         fs::create_dir_all(settings_dir)?;
         let path = settings_dir.join("settings.json");
         let serialized = serde_json::to_vec_pretty(self)?;
-        fs::write(&path, serialized)
-            .with_context(|| format!("failed to write {}", path.display()))?;
+        write_private_file(&path, &serialized)
+    }
+}
+
+fn write_private_file(path: &Path, content: &[u8]) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("settings.json");
+    let nonce = auth::generate_nonce_hex();
+    let tmp_path = parent.join(format!(".{file_name}.{}.tmp", &nonce[..12]));
+
+    let write_res = (|| -> Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&tmp_path)
+            .with_context(|| format!("failed to create temporary file {}", tmp_path.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| {
+                    format!("failed to restrict permissions on {}", tmp_path.display())
+                })?;
         }
+        file.write_all(content)
+            .with_context(|| format!("failed to write temporary file {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to sync temporary file {}", tmp_path.display()))?;
+        drop(file);
+        fs::rename(&tmp_path, path)
+            .with_context(|| format!("failed to replace {}", path.display()))?;
         Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
+    write_res
 }
 
 fn default_device_name() -> String {
