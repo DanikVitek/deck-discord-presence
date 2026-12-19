@@ -50,12 +50,17 @@ pub fn verify_pin(expected: &str, candidate: &str) -> bool {
         .into()
 }
 
-/// Computes `hex(HMAC-SHA256(key = token, msg = nonce))` for challenge-response auth.
-pub fn compute_auth_hmac_hex(token_hex: &str, nonce_hex: &str) -> Result<String, ProtocolError> {
+fn init_hmac(token_hex: &str, nonce_hex: &str) -> Result<HmacSha256, ProtocolError> {
     let key = hex::decode(token_hex)?;
     let nonce = hex::decode(nonce_hex)?;
     let mut mac = HmacSha256::new_from_slice(&key).map_err(|_| ProtocolError::InvalidKeyLength)?;
     mac.update(&nonce);
+    Ok(mac)
+}
+
+/// Computes `hex(HMAC-SHA256(key = token, msg = nonce))` for challenge-response auth.
+pub fn compute_auth_hmac_hex(token_hex: &str, nonce_hex: &str) -> Result<String, ProtocolError> {
+    let mac = init_hmac(token_hex, nonce_hex)?;
     Ok(hex::encode(mac.finalize().into_bytes()))
 }
 
@@ -65,11 +70,8 @@ pub fn verify_auth_hmac(
     nonce_hex: &str,
     candidate_hmac_hex: &str,
 ) -> Result<bool, ProtocolError> {
-    let key = hex::decode(token_hex)?;
-    let nonce = hex::decode(nonce_hex)?;
+    let mac = init_hmac(token_hex, nonce_hex)?;
     let candidate = hex::decode(candidate_hmac_hex)?;
-    let mut mac = HmacSha256::new_from_slice(&key).map_err(|_| ProtocolError::InvalidKeyLength)?;
-    mac.update(&nonce);
     Ok(mac.verify_slice(&candidate).is_ok())
 }
 
