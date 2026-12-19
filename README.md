@@ -4,9 +4,10 @@ Relay active Steam Deck game sessions and live Discord SDK Rich Presence to your
 
 ## How it works
 
-This project uses two mechanisms over one authenticated LAN connection:
+This project relays game activity over one authenticated LAN connection:
 
 - PC stub process (OS process detection). The Steam Deck daemon watches `/proc` and Steam library metadata (`libraryfolders.vdf`, `appmanifest_*.acf`, `shortcuts.vdf`) to detect native, Proton, and non-Steam games. It sends heartbeats to the PC daemon over LAN. The PC daemon matches the game against Discord's `applications/detectable` database and starts a 0%-CPU idle executable (`deck-discord-stub`) at the game's expected relative path. Your PC's Discord client detects this stub natively. This gives you official game badges, activity history, Discord Quests support, offline Steam sessions, and non-Steam games.
+- Discord IPC fallback (empty executable rules). When a matched Discord catalog entry has no executable rule for your OS, the PC daemon sends `SET_ACTIVITY` over local Discord IPC. It uses that game's official Discord Application ID to show the game name and elapsed timer until the game stops or opens its own SDK channel.
 - Discord SDK IPC tunnel (`discord-ipc-0` and Proton bridge). The Steam Deck daemon listens on `/run/user/<uid>/discord-ipc-0` for native Linux games and existing `wine-discord-ipc-bridge` or SteamTinkerLaunch setups. It also listens on `127.0.0.1:48722`, where `deck-discord-pipe-bridge.exe` forwards `\\.\pipe\discord-ipc-0` from inside Proton and Wine prefixes. The daemon multiplexes raw Discord GameSDK and Social SDK frames over the same authenticated LAN TCP connection to your PC's local Discord IPC endpoint. This relays live map, party size, timer, and Ask-to-Join Rich Presence.
 
 | Capability | PC stub process | SDK IPC tunnel | Combined |
@@ -18,14 +19,7 @@ This project uses two mechanisms over one authenticated LAN connection:
 
 ---
 
-## Architecture
-
-- `crates/protocol` (`deck-discord-protocol`): Shared wire protocol with length-prefixed binary framing, UDP LAN discovery on port `48720`, and a TCP relay on port `48721`. It also handles 6-digit PIN pairing and constant-time HMAC-SHA256 challenge-response authentication.
-- `crates/stub` (`deck-discord-stub`): Zero-dependency, 0%-CPU idle executable hardlinked or copied to the game's expected relative executable path on the PC. Unlike symlinks to `/usr/bin/sleep`, real binaries keep `/proc/<pid>/exe` and `/proc/<pid>/cmdline` intact.
-- `crates/pc-daemon` (`deck-discord-pc`): Cross-platform PC daemon for Linux and Windows. It includes a CLI, a cached `applications/detectable` DB matcher, a path-sanitized `StubManager` (`isolated` default and opt-in `steam_library` Quest mode), native Discord IPC Unix socket and named-pipe forwarding, and OS auto-start (`auto-launch`). It also provides a pure-Rust system tray using native `zbus` 6 StatusNotifierItem and DBusMenu on Linux and KDE Plasma, `tray-icon` on Windows, and `notify-rust` PIN notifications.
-- `crates/deck-daemon` (`deck-discord-deck`): Steam Deck daemon that runs as user `deck` with no root privileges. It polls `/proc`, parses Steam `libraryfolders.vdf`, `appmanifest_*.acf`, and `shortcuts.vdf`, serves `/run/user/1000/discord-ipc-0` and `127.0.0.1:48722`, and launches the Proton pipe bridge automatically. The Unix socket supports native games as well as existing `wine-discord-ipc-bridge` and SteamTinkerLaunch setups, while `127.0.0.1:48722` serves Proton containers.
-- `crates/proton-pipe-bridge` (`deck-discord-pipe-bridge.exe`): Lightweight Windows binary that bridges `\\.\pipe\discord-ipc-0` inside Proton and Wine prefixes to `127.0.0.1:48722`. Loopback is always shared across `pressure-vessel` containers.
-- `decky-plugin/`: Decky Loader 4.0 plugin (`api_version: 1`, `@decky/api`, `@decky/ui`, Rollup 5, TypeScript 6). It adds a Game Mode Quick Access Menu (QAM) UI to discover PCs and pair with a 6-digit PIN. From the same panel, you can toggle the PC stub relay and SDK IPC tunnel, configure Proton bridging, and monitor live status.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the project structure, system diagram, component breakdown, data stores, and security model.
 
 ---
 
