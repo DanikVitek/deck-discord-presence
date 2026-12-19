@@ -292,9 +292,9 @@ Project formatting & lint standards:
 
 ```bash
 cargo +nightly fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo check -p deck-discord-pipe-bridge -p deck-discord-pc -p deck-discord-stub --target x86_64-pc-windows-gnu
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo clippy -p deck-discord-pipe-bridge -p deck-discord-pc -p deck-discord-stub --target x86_64-pc-windows-gnu -- -D warnings
 cd decky-plugin && pnpm run typecheck && pnpm run build
 cd decky-plugin && uv sync && uv run ruff check && uv run basedpyright
 ```

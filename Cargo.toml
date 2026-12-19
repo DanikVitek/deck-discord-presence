@@ -7,6 +7,12 @@ members = [
     "crates/deck-daemon",
     "crates/proton-pipe-bridge",
 ]
+default-members = [
+    "crates/protocol",
+    "crates/stub",
+    "crates/pc-daemon",
+    "crates/deck-daemon",
+]
 
 [workspace.package]
 edition = "2024"

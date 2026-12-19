@@ -60,21 +60,19 @@ mod win_bridge {
     }
 }
 
-cfg_select! {
-    windows => {
-        fn main() -> std::io::Result<()> {
+fn main() -> std::io::Result<()> {
+    cfg_select! {
+        windows => {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
                 .build()?;
             runtime.block_on(win_bridge::run())
         }
-    }
-    _ => {
-        fn main() {
-            eprintln!(
+        _ => {
+            compile_error!(
                 "deck-discord-pipe-bridge targets Windows/Proton (build with --target x86_64-pc-windows-gnu)."
-            );
+            )
         }
     }
 }
