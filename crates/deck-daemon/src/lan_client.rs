@@ -24,18 +24,28 @@ use serde::{
     Deserialize,
     Serialize,
 };
+use tokio::net::tcp::{
+    OwnedReadHalf,
+    OwnedWriteHalf,
+};
 use tokio::net::{
     TcpStream,
     UdpSocket,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{
+    mpsc,
+    watch,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{
     info,
     warn,
 };
 
-use crate::config::DeckConfig;
+use crate::config::{
+    LanDesiredState,
+    LanTarget,
+};
 use crate::ipc_listener::IpcRegistry;
 use crate::state::{
     ConnectionState,
@@ -44,11 +54,10 @@ use crate::state::{
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-struct SessionTarget<'a> {
-    host: &'a str,
-    port: u16,
-    token: &'a str,
-    device_name: &'a str,
+enum SessionExit {
+    Shutdown,
+    TargetChanged,
+    Disconnected,
 }
 
 async fn read_server_control<R: tokio::io::AsyncRead + Unpin>(
@@ -183,58 +192,80 @@ pub async fn pair_with_pc(
     }
 }
 
-/// Runs a persistent, auto-reconnecting authenticated relay session to the paired PC.
+/// Runs a persistent, auto-reconnecting authenticated relay session that reacts to
+/// [`LanDesiredState`] updates without respawning this task.
 pub async fn run_connection_loop(
-    config: DeckConfig,
+    mut desired_rx: watch::Receiver<LanDesiredState>,
     state: Arc<DeckState>,
     registry: Arc<IpcRegistry>,
     mut outgoing_rx: mpsc::Receiver<Frame>,
     shutdown: CancellationToken,
 ) {
-    let (Some(host), Some(token)) = (config.pc_host.clone(), config.auth_token.clone()) else {
-        state.update(|s| {
-            s.connection_state = ConnectionState::NotPaired;
-            s.last_error = None;
-        });
-        return;
-    };
-
     let mut backoff_secs = 1_u64;
 
     loop {
         if shutdown.is_cancelled() {
             break;
         }
+        let desired = desired_rx.borrow_and_update().clone();
+        let target = match desired {
+            LanDesiredState::Disabled => {
+                reset_disconnected_state(&state, ConnectionState::Disabled, None);
+                if !wait_while_idle(&mut desired_rx, &mut outgoing_rx, &shutdown).await {
+                    break;
+                }
+                backoff_secs = 1;
+                continue;
+            }
+            LanDesiredState::NotPaired => {
+                reset_disconnected_state(&state, ConnectionState::NotPaired, None);
+                if !wait_while_idle(&mut desired_rx, &mut outgoing_rx, &shutdown).await {
+                    break;
+                }
+                backoff_secs = 1;
+                continue;
+            }
+            LanDesiredState::Connect(target) => target,
+        };
+
         state.update(|s| {
             s.connection_state = ConnectionState::Connecting;
         });
 
-        let target = SessionTarget {
-            host: &host,
-            port: config.pc_port,
-            token: &token,
-            device_name: &config.device_name,
-        };
-        match run_single_session(&target, &state, &registry, &mut outgoing_rx, &shutdown).await {
-            Ok(()) => {
-                backoff_secs = 1;
-            }
-            Err(err) => {
-                warn!(error = %err, host = %host, port = config.pc_port, "LAN relay session error");
-                state.update(|s| {
-                    s.connection_state = ConnectionState::Disconnected;
-                    s.last_error = Some(err.to_string());
-                    s.pc_stub_running = false;
-                    s.pc_rpc_fallback_active = false;
-                    s.pc_ipc_active_channels = 0;
-                });
-            }
-        }
+        let outcome = run_single_session(
+            &target,
+            &mut desired_rx,
+            &state,
+            &registry,
+            &mut outgoing_rx,
+            &shutdown,
+        )
+        .await;
 
         registry.close_all();
 
         // Drain stale queued IPC data frames from the dead connection.
         while outgoing_rx.try_recv().is_ok() {}
+
+        match outcome {
+            Ok(SessionExit::Shutdown) => break,
+            Ok(SessionExit::TargetChanged) => {
+                backoff_secs = 1;
+                continue;
+            }
+            Ok(SessionExit::Disconnected) => {
+                reset_disconnected_state(&state, ConnectionState::Disconnected, None);
+                backoff_secs = 1;
+            }
+            Err(err) => {
+                warn!(error = %err, host = %target.host, port = target.port, "LAN relay session error");
+                reset_disconnected_state(
+                    &state,
+                    ConnectionState::Disconnected,
+                    Some(err.to_string()),
+                );
+            }
+        }
 
         if shutdown.is_cancelled() {
             break;
@@ -242,19 +273,58 @@ pub async fn run_connection_loop(
 
         tokio::select! {
             () = shutdown.cancelled() => break,
-            () = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {},
+            changed = desired_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                backoff_secs = 1;
+            },
+            () = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {
+                backoff_secs = (backoff_secs * 2).min(15);
+            },
         }
-        backoff_secs = (backoff_secs * 2).min(15);
     }
 }
 
-async fn run_single_session(
-    target: &SessionTarget<'_>,
-    state: &Arc<DeckState>,
-    registry: &Arc<IpcRegistry>,
+fn reset_disconnected_state(
+    state: &DeckState,
+    connection_state: ConnectionState,
+    last_error: Option<String>,
+) {
+    state.update(|s| {
+        s.connection_state = connection_state;
+        s.last_error = last_error;
+        s.pc_matched_game = None;
+        s.pc_discord_app_id = None;
+        s.pc_stub_path = None;
+        s.pc_stub_running = false;
+        s.pc_rpc_fallback_active = false;
+        s.pc_ipc_active_channels = 0;
+    });
+}
+
+async fn wait_while_idle(
+    desired_rx: &mut watch::Receiver<LanDesiredState>,
     outgoing_rx: &mut mpsc::Receiver<Frame>,
     shutdown: &CancellationToken,
-) -> Result<()> {
+) -> bool {
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => return false,
+            changed = desired_rx.changed() => return changed.is_ok(),
+            out = outgoing_rx.recv() => {
+                if out.is_none() {
+                    return false;
+                }
+            },
+        }
+    }
+}
+
+async fn connect_and_authenticate(
+    target: &LanTarget,
+    state: &DeckState,
+) -> Result<(OwnedReadHalf, OwnedWriteHalf)> {
     let addr = format!("{}:{}", target.host, target.port);
     let stream = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(&addr))
         .await
@@ -273,9 +343,9 @@ async fn run_single_session(
         bail!("expected Hello message");
     };
 
-    let response_hmac_hex = auth::compute_auth_hmac_hex(target.token, &nonce_hex)?;
+    let response_hmac_hex = auth::compute_auth_hmac_hex(&target.token, &nonce_hex)?;
     let auth_msg = ClientMessage::AuthResponse {
-        device_name: target.device_name.to_owned(),
+        device_name: target.device_name.clone(),
         response_hmac_hex,
     };
     write_frame(&mut writer, &Frame::client_message(&auth_msg)?).await?;
@@ -299,8 +369,31 @@ async fn run_single_session(
         s.config.pc_os = Some(pc_os);
     });
 
+    Ok((reader, writer))
+}
+
+async fn run_single_session(
+    target: &LanTarget,
+    desired_rx: &mut watch::Receiver<LanDesiredState>,
+    state: &DeckState,
+    registry: &IpcRegistry,
+    outgoing_rx: &mut mpsc::Receiver<Frame>,
+    shutdown: &CancellationToken,
+) -> Result<SessionExit> {
+    let (mut reader, mut writer) = tokio::select! {
+        () = shutdown.cancelled() => return Ok(SessionExit::Shutdown),
+        changed = desired_rx.changed() => {
+            return Ok(if changed.is_ok() {
+                SessionExit::TargetChanged
+            } else {
+                SessionExit::Shutdown
+            });
+        },
+        res = connect_and_authenticate(target, state) => res?,
+    };
+
     // Immediately sync the active game if one is already running on connect.
-    if let Some(game) = state.snapshot().active_game {
+    if let Some(game) = state.active_game() {
         let start = ClientMessage::GameStarted(game);
         write_frame(&mut writer, &Frame::client_message(&start)?).await?;
     }
@@ -312,7 +405,15 @@ async fn run_single_session(
         tokio::select! {
             () = shutdown.cancelled() => {
                 let _ = write_frame(&mut writer, &Frame::client_message(&ClientMessage::GameStopped)?).await;
-                return Ok(());
+                return Ok(SessionExit::Shutdown);
+            },
+            changed = desired_rx.changed() => {
+                let _ = write_frame(&mut writer, &Frame::client_message(&ClientMessage::GameStopped)?).await;
+                return Ok(if changed.is_ok() {
+                    SessionExit::TargetChanged
+                } else {
+                    SessionExit::Shutdown
+                });
             },
             _ = ping_interval.tick() => {
                 write_frame(&mut writer, &Frame::client_message(&ClientMessage::Ping)?).await?;
@@ -322,12 +423,12 @@ async fn run_single_session(
                     Some(frame) => {
                         write_frame(&mut writer, &frame).await?;
                     },
-                    None => return Ok(()),
+                    None => return Ok(SessionExit::Shutdown),
                 }
             },
             incoming = read_frame(&mut reader) => {
                 let Some(frame) = incoming? else {
-                    return Ok(());
+                    return Ok(SessionExit::Disconnected);
                 };
                 match frame {
                     Frame::Control(raw) => {

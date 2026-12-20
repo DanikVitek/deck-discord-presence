@@ -15,7 +15,11 @@ pub mod proton_bridge;
 pub mod state;
 pub mod steam;
 
-pub use config::DeckConfig;
+pub use config::{
+    DeckConfig,
+    LanDesiredState,
+    LanTarget,
+};
 pub use state::{
     ConnectionState,
     DeckState,

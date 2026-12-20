@@ -6,14 +6,16 @@ use deck_discord_protocol::{
     OsKind,
     ServerMessage,
 };
-use parking_lot::RwLock;
 use serde::{
     Deserialize,
     Serialize,
 };
 use tokio::sync::watch;
 
-use crate::config::DeckConfig;
+use crate::config::{
+    DeckConfig,
+    LanDesiredState,
+};
 
 /// Current LAN connection lifecycle state reported to Decky QAM.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,7 +94,6 @@ impl From<&DeckConfig> for ConfigView {
 /// Thread-safe shared state for the Steam Deck daemon.
 #[derive(Debug)]
 pub struct DeckState {
-    inner: RwLock<DeckStateSnapshot>,
     tx: watch::Sender<DeckStateSnapshot>,
 }
 
@@ -104,12 +105,10 @@ impl DeckState {
         proton_launch_option: String,
         proton_bridge_available: bool,
     ) -> Arc<Self> {
-        let connection_state = if !config.enabled {
-            ConnectionState::Disabled
-        } else if config.is_paired() {
-            ConnectionState::Connecting
-        } else {
-            ConnectionState::NotPaired
+        let connection_state = match config.lan_desired_state() {
+            LanDesiredState::Disabled => ConnectionState::Disabled,
+            LanDesiredState::NotPaired => ConnectionState::NotPaired,
+            LanDesiredState::Connect(_) => ConnectionState::Connecting,
         };
         let snapshot = DeckStateSnapshot {
             connection_state,
@@ -118,11 +117,8 @@ impl DeckState {
             proton_bridge_available,
             ..DeckStateSnapshot::default()
         };
-        let (tx, _rx) = watch::channel(snapshot.clone());
-        Arc::new(Self {
-            inner: RwLock::new(snapshot),
-            tx,
-        })
+        let (tx, _rx) = watch::channel(snapshot);
+        Arc::new(Self { tx })
     }
 
     /// Subscribes to live state changes.
@@ -134,17 +130,23 @@ impl DeckState {
     /// Returns a cloned snapshot of current state.
     #[must_use]
     pub fn snapshot(&self) -> DeckStateSnapshot {
-        self.inner.read().clone()
+        self.tx.borrow().clone()
+    }
+
+    /// Returns a clone of the currently active game without cloning the full snapshot.
+    #[must_use]
+    pub fn active_game(&self) -> Option<GameInfo> {
+        self.tx.borrow().active_game.clone()
+    }
+
+    /// Serializes the current state snapshot to JSON without cloning it first.
+    pub fn to_json_value(&self) -> serde_json::Result<serde_json::Value> {
+        serde_json::to_value(&*self.tx.borrow())
     }
 
     /// Mutates state and broadcasts the updated snapshot to subscribers.
     pub fn update(&self, f: impl FnOnce(&mut DeckStateSnapshot)) {
-        let snapshot = {
-            let mut guard = self.inner.write();
-            f(&mut guard);
-            guard.clone()
-        };
-        let _ = self.tx.send(snapshot);
+        self.tx.send_modify(f);
     }
 
     /// Applies an incoming [`ServerMessage::PcStatus`] update from the PC daemon.

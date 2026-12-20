@@ -1,4 +1,5 @@
 use core::time::Duration;
+use std::borrow::Cow;
 use std::path::{
     Path,
     PathBuf,
@@ -7,7 +8,10 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use clap::Parser;
-use deck_discord_deck::config::DeckConfig;
+use deck_discord_deck::config::{
+    DeckConfig,
+    LanDesiredState,
+};
 use deck_discord_deck::control::{
     RpcOutbound,
     RpcRequest,
@@ -26,7 +30,6 @@ use deck_discord_deck::proc_watcher::scan_running_game;
 use deck_discord_deck::proton_bridge::ProtonBridgeManager;
 use deck_discord_deck::state::{
     ConfigView,
-    ConnectionState,
     DeckState,
 };
 use deck_discord_deck::steam::SteamLibraryIndex;
@@ -34,7 +37,8 @@ use deck_discord_protocol::{
     ClientMessage,
     Frame,
 };
-use parking_lot::Mutex;
+use directories::ProjectDirs;
+use parking_lot::RwLock;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::io::{
@@ -42,7 +46,10 @@ use tokio::io::{
     AsyncWriteExt,
     BufReader,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{
+    mpsc,
+    watch,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{
     info,
@@ -116,82 +123,68 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let project_dirs =
         directories::ProjectDirs::from("dev", "deck-discord-presence", "deck-discord-presence");
-    let settings_dir = cli.settings_dir.unwrap_or_else(|| {
-        project_dirs.as_ref().map_or_else(
-            || PathBuf::from(".config/deck-discord-presence"),
-            |d| d.config_dir().to_path_buf(),
-        )
-    });
-    let data_dir = project_dirs.as_ref().map_or_else(
-        || settings_dir.clone(),
-        |d| d.data_local_dir().to_path_buf(),
+    let settings_dir = cli.settings_dir.map_or_else(
+        || {
+            Cow::Borrowed(project_dirs.as_ref().map_or(
+                Path::new(".config/deck-discord-presence"),
+                ProjectDirs::config_dir,
+            ))
+        },
+        Cow::Owned,
     );
+    let config = DeckConfig::load_or_create(&settings_dir)?;
+    let data_dir = project_dirs
+        .as_ref()
+        .map_or(&*settings_dir, ProjectDirs::data_local_dir);
     let _ = cli.log_dir;
 
-    let config = DeckConfig::load_or_create(&settings_dir)?;
-    let bridge_mgr = Arc::new(Mutex::new(ProtonBridgeManager::new(
+    let bridge_mgr = Arc::new(RwLock::new(ProtonBridgeManager::new(
         cli.plugin_dir.as_deref(),
-        &data_dir,
+        data_dir,
         config.ipc_bridge_port,
     )));
     let (launch_option, bridge_available) = {
-        let guard = bridge_mgr.lock();
+        let guard = bridge_mgr.read();
         (guard.launch_option_command(), guard.is_available())
     };
 
     let state = DeckState::new(&config, launch_option, bridge_available);
     let registry = IpcRegistry::new();
-    let unix_socket_path = default_unix_socket_path(cli.runtime_dir.as_deref());
+    let unix_socket_path = Arc::<Path>::from(default_unix_socket_path(cli.runtime_dir.as_deref()));
     let shutdown = CancellationToken::new();
 
+    let (config_tx, config_rx) = watch::channel(Arc::new(config.clone()));
+    let (lan_desired_tx, lan_desired_rx) = watch::channel(config.lan_desired_state());
+
     // Outbound channel carrying control and IPC frames to the active LAN session.
-    let (to_lan_tx, mut to_lan_rx) = mpsc::channel::<Frame>(256);
-    let (conn_out_tx, conn_out_rx) = mpsc::channel::<Frame>(256);
+    let (to_lan_tx, to_lan_rx) = mpsc::channel::<Frame>(256);
 
-    // Indirection channel so LAN/IPC workers can restart cleanly when config changes.
-    let forward_tx = Arc::new(Mutex::new(Some(conn_out_tx)));
-    let forward_ref = Arc::clone(&forward_tx);
-    let forward_shutdown = shutdown.child_token();
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                () = forward_shutdown.cancelled() => break,
-                frame = to_lan_rx.recv() => {
-                    let Some(frame) = frame else { break };
-                    let target = forward_ref.lock().clone();
-                    if let Some(tx) = target {
-                        let _ = tx.send(frame).await;
-                    }
-                },
-            }
-        }
-    });
-
-    let workers = spawn_workers(
-        &config,
-        &state,
-        &registry,
-        &unix_socket_path,
-        &to_lan_tx,
-        conn_out_rx,
-        &shutdown,
-    );
+    let lan_task = tokio::spawn(run_connection_loop(
+        lan_desired_rx,
+        Arc::clone(&state),
+        Arc::clone(&registry),
+        to_lan_rx,
+        shutdown.child_token(),
+    ));
 
     let mut runtime = DaemonRuntime {
         config,
-        settings_dir,
+        config_tx,
+        lan_desired_tx,
+        settings_dir: settings_dir.into_owned(),
         state,
         registry,
         unix_socket_path,
         to_lan_tx,
-        forward_tx,
         bridge_mgr,
-        workers,
+        ipc_worker: None,
         shutdown,
     };
+    runtime.sync_ipc_worker().await;
 
     // Spawn /proc watcher loop (game detection + Proton auto-bridge trigger).
     let watcher_task = tokio::spawn(run_proc_watcher_loop(
+        config_rx,
         Arc::clone(&runtime.state),
         runtime.to_lan_tx.clone(),
         Arc::clone(&runtime.bridge_mgr),
@@ -212,8 +205,8 @@ async fn main() -> Result<()> {
                         if changed.is_err() {
                             break;
                         }
-                        let snap = state_rx.borrow().clone();
-                        if let Ok(val) = serde_json::to_value(snap) {
+                        let serialized = serde_json::to_value(&*state_rx.borrow_and_update());
+                        if let Ok(val) = serialized {
                             let _ = event_tx.send(RpcOutbound::state_changed(val)).await;
                         }
                     },
@@ -273,135 +266,122 @@ async fn main() -> Result<()> {
     }
 
     runtime.shutdown.cancel();
-    runtime.workers.cancel_and_wait().await;
-    runtime.bridge_mgr.lock().stop();
+    if let Some(worker) = runtime.ipc_worker.take() {
+        worker.cancel_and_wait().await;
+    }
+    let _ = lan_task.await;
+    runtime.bridge_mgr.write().stop();
     let _ = watcher_task.await;
     Ok(())
 }
 
-struct WorkerHandles {
-    token: CancellationToken,
-    lan_task: Option<tokio::task::JoinHandle<()>>,
-    ipc_task: Option<tokio::task::JoinHandle<()>>,
+struct IpcWorker {
+    port: u16,
+    cancel: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
 }
 
-impl WorkerHandles {
-    async fn cancel_and_wait(&mut self) {
-        self.token.cancel();
-        if let Some(t) = self.lan_task.take() {
-            let _ = t.await;
-        }
-        if let Some(t) = self.ipc_task.take() {
-            let _ = t.await;
-        }
-    }
-}
-
-fn spawn_workers(
-    config: &DeckConfig,
-    state: &Arc<DeckState>,
-    registry: &Arc<IpcRegistry>,
-    unix_socket_path: &Path,
-    to_lan_tx: &mpsc::Sender<Frame>,
-    conn_out_rx: mpsc::Receiver<Frame>,
-    parent_shutdown: &CancellationToken,
-) -> WorkerHandles {
-    let token = parent_shutdown.child_token();
-
-    if !config.enabled {
-        state.update(|s| {
-            s.connection_state = ConnectionState::Disabled;
-            s.pc_stub_running = false;
-            s.pc_rpc_fallback_active = false;
-            s.pc_ipc_active_channels = 0;
-        });
-        return WorkerHandles {
-            token,
-            lan_task: None,
-            ipc_task: None,
-        };
-    }
-
-    let lan_task = if config.is_paired() {
-        let cfg = config.clone();
-        let st = Arc::clone(state);
-        let reg = Arc::clone(registry);
-        let tok = token.clone();
-        Some(tokio::spawn(run_connection_loop(
-            cfg,
-            st,
-            reg,
-            conn_out_rx,
-            tok,
-        )))
-    } else {
-        state.update(|s| {
-            s.connection_state = ConnectionState::NotPaired;
-            s.last_error = None;
-        });
-        None
-    };
-
-    let ipc_task = if config.ipc_tunnel_enabled && config.is_paired() {
-        let sock = unix_socket_path.to_path_buf();
-        let port = config.ipc_bridge_port;
-        let reg = Arc::clone(registry);
-        let tx = to_lan_tx.clone();
-        let st = Arc::clone(state);
-        let tok = token.clone();
-        Some(tokio::spawn(async move {
-            if let Err(err) = run_ipc_listeners(sock, port, reg, tx, st, tok).await {
-                warn!(error = %err, "Discord IPC listener exited");
-            }
-        }))
-    } else {
-        None
-    };
-
-    WorkerHandles {
-        token,
-        lan_task,
-        ipc_task,
+impl IpcWorker {
+    async fn cancel_and_wait(self) {
+        self.cancel.cancel();
+        let _ = self.task.await;
     }
 }
 
 struct DaemonRuntime {
     config: DeckConfig,
+    config_tx: watch::Sender<Arc<DeckConfig>>,
+    lan_desired_tx: watch::Sender<LanDesiredState>,
     settings_dir: PathBuf,
     state: Arc<DeckState>,
     registry: Arc<IpcRegistry>,
-    unix_socket_path: PathBuf,
+    unix_socket_path: Arc<Path>,
     to_lan_tx: mpsc::Sender<Frame>,
-    forward_tx: Arc<Mutex<Option<mpsc::Sender<Frame>>>>,
-    bridge_mgr: Arc<Mutex<ProtonBridgeManager>>,
-    workers: WorkerHandles,
+    bridge_mgr: Arc<RwLock<ProtonBridgeManager>>,
+    ipc_worker: Option<IpcWorker>,
     shutdown: CancellationToken,
 }
 
 impl DaemonRuntime {
     fn state_reply(&self, id: u64) -> RpcOutbound {
-        match serde_json::to_value(self.state.snapshot()) {
+        match self.state.to_json_value() {
             Ok(v) => RpcOutbound::ok(id, v),
             Err(err) => RpcOutbound::err(id, err.to_string()),
         }
     }
 
-    async fn restart_workers(&mut self) {
-        self.workers.cancel_and_wait().await;
-        let (new_tx, new_rx) = mpsc::channel::<Frame>(256);
-        *self.forward_tx.lock() = Some(new_tx);
+    async fn sync_ipc_worker(&mut self) {
+        let desired_port = self.config.ipc_bridge_listen_port();
+        if self.ipc_worker.as_ref().map(|w| w.port) == desired_port {
+            return;
+        }
+        if let Some(worker) = self.ipc_worker.take() {
+            worker.cancel_and_wait().await;
+        }
+        if let Some(port) = desired_port {
+            let cancel = self.shutdown.child_token();
+            let unix_socket_path = Arc::clone(&self.unix_socket_path);
+            let registry = Arc::clone(&self.registry);
+            let to_lan_tx = self.to_lan_tx.clone();
+            let state = Arc::clone(&self.state);
+            let task_cancel = cancel.clone();
+            let task = tokio::spawn(async move {
+                if let Err(err) = run_ipc_listeners(
+                    unix_socket_path,
+                    port,
+                    registry,
+                    to_lan_tx,
+                    state,
+                    task_cancel,
+                )
+                .await
+                {
+                    warn!(error = %err, "Discord IPC listener exited");
+                }
+            });
+            self.ipc_worker = Some(IpcWorker { port, cancel, task });
+        }
+    }
+
+    async fn apply_config_change(&mut self) {
+        let should_run_bridge =
+            self.config.enabled && self.config.ipc_tunnel_enabled && self.config.proton_auto_bridge;
+        let new_launch_opt = {
+            let mut mgr = self.bridge_mgr.upgradable_read();
+            mgr.update_port(self.config.ipc_bridge_port);
+            let launch_opt = mgr.launch_option_command();
+            if !should_run_bridge {
+                mgr.with_upgraded(ProtonBridgeManager::stop);
+            }
+            launch_opt
+        };
         self.state.update(|s| {
+            let preserve_peer_meta =
+                self.config.pc_host.is_some() && s.config.pc_host == self.config.pc_host;
+            let prev_hostname = preserve_peer_meta
+                .then(|| s.config.pc_hostname.take())
+                .flatten();
+            let prev_os = preserve_peer_meta.then(|| s.config.pc_os.take()).flatten();
             s.config = ConfigView::from(&self.config);
+            if s.config.pc_hostname.is_none() {
+                s.config.pc_hostname = prev_hostname;
+            }
+            if s.config.pc_os.is_none() {
+                s.config.pc_os = prev_os;
+            }
+            s.proton_launch_option = new_launch_opt;
         });
-        self.workers = spawn_workers(
-            &self.config,
-            &self.state,
-            &self.registry,
-            &self.unix_socket_path,
-            &self.to_lan_tx,
-            new_rx,
-            &self.shutdown,
-        );
+        let _ = self.config_tx.send(Arc::new(self.config.clone()));
+        let desired = self.config.lan_desired_state();
+        self.lan_desired_tx.send_if_modified(|current| {
+            if *current == desired {
+                false
+            } else {
+                *current = desired;
+                true
+            }
+        });
+        self.sync_ipc_worker().await;
     }
 
     async fn handle_rpc(&mut self, req: RpcRequest) -> RpcOutbound {
@@ -427,7 +407,7 @@ impl DaemonRuntime {
                 RpcOutbound::ok(req.id, json!({ "requested": true }))
             }
             "get_launch_option_cmd" => {
-                let cmd = self.bridge_mgr.lock().launch_option_command();
+                let cmd = self.bridge_mgr.read().launch_option_command();
                 RpcOutbound::ok(req.id, json!({ "command": cmd }))
             }
             "shutdown" => RpcOutbound::ok(req.id, json!({ "ok": true })),
@@ -458,7 +438,7 @@ impl DaemonRuntime {
                 if let Err(err) = self.config.save(&self.settings_dir) {
                     return RpcOutbound::err(id, err.to_string());
                 }
-                self.restart_workers().await;
+                self.apply_config_change().await;
                 self.state_reply(id)
             }
             Err(err) => RpcOutbound::err(id, err.to_string()),
@@ -470,6 +450,10 @@ impl DaemonRuntime {
             Ok(p) => p,
             Err(err) => return RpcOutbound::err(id, err.to_string()),
         };
+        if self.config.pc_host.as_deref() != Some(params.host.as_str()) {
+            self.config.pc_hostname = None;
+            self.config.pc_os = None;
+        }
         self.config.pc_host = Some(params.host);
         self.config.pc_port = params.port;
         self.config.auth_token = Some(params.token);
@@ -477,7 +461,7 @@ impl DaemonRuntime {
         if let Err(err) = self.config.save(&self.settings_dir) {
             return RpcOutbound::err(id, err.to_string());
         }
-        self.restart_workers().await;
+        self.apply_config_change().await;
         self.state_reply(id)
     }
 
@@ -489,7 +473,6 @@ impl DaemonRuntime {
         if let Err(err) = self.config.save(&self.settings_dir) {
             return RpcOutbound::err(id, err.to_string());
         }
-        self.restart_workers().await;
         self.state.update(|s| {
             s.pc_matched_game = None;
             s.pc_discord_app_id = None;
@@ -498,6 +481,7 @@ impl DaemonRuntime {
             s.pc_rpc_fallback_active = false;
             s.pc_ipc_active_channels = 0;
         });
+        self.apply_config_change().await;
         self.state_reply(id)
     }
 
@@ -531,27 +515,16 @@ impl DaemonRuntime {
         if let Err(err) = self.config.save(&self.settings_dir) {
             return RpcOutbound::err(id, err.to_string());
         }
-        let new_launch_opt = {
-            let mut mgr = self.bridge_mgr.lock();
-            mgr.update_port(self.config.ipc_bridge_port);
-            if !self.config.proton_auto_bridge {
-                mgr.stop();
-            }
-            mgr.launch_option_command()
-        };
-        self.state.update(|s| {
-            s.config = ConfigView::from(&self.config);
-            s.proton_launch_option = new_launch_opt;
-        });
-        self.restart_workers().await;
+        self.apply_config_change().await;
         self.state_reply(id)
     }
 }
 
 async fn run_proc_watcher_loop(
+    mut config_rx: watch::Receiver<Arc<DeckConfig>>,
     state: Arc<DeckState>,
     to_lan_tx: mpsc::Sender<Frame>,
-    bridge_mgr: Arc<Mutex<ProtonBridgeManager>>,
+    bridge_mgr: Arc<RwLock<ProtonBridgeManager>>,
     shutdown: CancellationToken,
 ) {
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -559,16 +532,28 @@ async fn run_proc_watcher_loop(
         .as_deref()
         .map_or_default(SteamLibraryIndex::load_from_home);
     let mut last_refresh = tokio::time::Instant::now();
-    let mut last_game_key: Option<String> = None;
+    let mut last_game_key: Option<(u32, String)> = None;
 
     loop {
-        let cfg = state.snapshot().config;
+        let cfg = Arc::clone(&config_rx.borrow_and_update());
         let poll = Duration::from_millis(cfg.poll_interval_ms.clamp(1000, 5000));
 
-        tokio::select! {
+        let woke_for_config = tokio::select! {
             () = shutdown.cancelled() => break,
-            () = tokio::time::sleep(poll) => {},
-        }
+            changed = config_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                true
+            },
+            () = tokio::time::sleep(poll) => false,
+        };
+
+        let cfg = if woke_for_config {
+            Arc::clone(&config_rx.borrow_and_update())
+        } else {
+            cfg
+        };
 
         if last_refresh.elapsed() > Duration::from_secs(60)
             && let Some(ref home_dir) = home
@@ -580,39 +565,42 @@ async fn run_proc_watcher_loop(
         let detected = scan_running_game(&steam_index, &cfg.ignored_exes);
         match detected {
             Some(proc_info) => {
-                let key = format!("{}:{}", proc_info.pid, proc_info.game.exe_path);
-                let is_new = last_game_key.as_deref() != Some(key.as_str());
+                let is_new = last_game_key.as_ref().is_none_or(|(pid, exe_path)| {
+                    *pid != proc_info.pid || exe_path != &proc_info.game.exe_path
+                });
+
+                if cfg.enabled && cfg.ipc_tunnel_enabled && cfg.proton_auto_bridge {
+                    bridge_mgr
+                        .write()
+                        .ensure_for_game(&proc_info, cfg.ipc_bridge_port);
+                } else {
+                    bridge_mgr.write().stop();
+                }
+
                 if is_new {
                     info!(game = %proc_info.game.name, exe = %proc_info.game.exe_name, proton = proc_info.game.is_proton, "detected running game");
-                    last_game_key = Some(key);
+                    last_game_key = Some((proc_info.pid, proc_info.game.exe_path.clone()));
+                    let active_game = proc_info.game.clone();
                     state.update(|s| {
-                        s.active_game = Some(proc_info.game.clone());
+                        s.active_game = Some(active_game);
                     });
                 }
 
                 if cfg.enabled && cfg.stub_relay_enabled {
                     let msg = if is_new {
-                        ClientMessage::GameStarted(proc_info.game.clone())
+                        ClientMessage::GameStarted(proc_info.game)
                     } else {
-                        ClientMessage::GameHeartbeat(proc_info.game.clone())
+                        ClientMessage::GameHeartbeat(proc_info.game)
                     };
                     if let Ok(frame) = Frame::client_message(&msg) {
                         let _ = to_lan_tx.send(frame).await;
                     }
                 }
-
-                if cfg.enabled && cfg.ipc_tunnel_enabled && cfg.proton_auto_bridge {
-                    bridge_mgr
-                        .lock()
-                        .ensure_for_game(&proc_info, cfg.ipc_bridge_port);
-                } else {
-                    bridge_mgr.lock().stop();
-                }
             }
             None => {
                 if last_game_key.take().is_some() {
                     info!("detected game exit");
-                    bridge_mgr.lock().stop();
+                    bridge_mgr.write().stop();
                     state.update(|s| {
                         s.active_game = None;
                     });

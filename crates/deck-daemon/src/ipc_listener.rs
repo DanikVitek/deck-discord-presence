@@ -111,7 +111,7 @@ pub fn default_unix_socket_path(runtime_dir_override: Option<&Path>) -> PathBuf 
     if let Some(dir) = runtime_dir_override {
         return dir.join("discord-ipc-0");
     }
-    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR")
         && !xdg.is_empty()
     {
         return PathBuf::from(xdg).join("discord-ipc-0");
@@ -128,7 +128,7 @@ pub fn default_unix_socket_path(runtime_dir_override: Option<&Path>) -> PathBuf 
 /// Binds both the native Unix socket (`discord-ipc-0`) and the loopback TCP endpoint
 /// used by `deck-discord-pipe-bridge.exe` inside Proton containers.
 pub async fn run_ipc_listeners(
-    unix_socket_path: PathBuf,
+    unix_socket_path: Arc<Path>,
     bridge_port: u16,
     registry: Arc<IpcRegistry>,
     to_lan_tx: mpsc::Sender<Frame>,

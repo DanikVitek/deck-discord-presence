@@ -68,16 +68,16 @@ impl ProtonBridgeManager {
 
     /// Updates the helper script port if user changed `ipc_bridge_port`.
     pub fn update_port(&self, bridge_port: u16) {
-        if let Some(ref exe) = self.bridge_exe {
+        if let Some(exe) = self.bridge_exe.as_deref() {
             let _ = write_helper_script(&self.helper_script_path, exe, bridge_port);
         }
     }
 
     /// Ensures a pipe-bridge process is spawned inside the active Proton game's prefix.
     pub fn ensure_for_game(&mut self, detected: &DetectedProcess, bridge_port: u16) {
-        let Some(bridge_exe) = self.bridge_exe.clone() else {
+        if self.bridge_exe.is_none() {
             return;
-        };
+        }
         if !detected.game.is_proton {
             self.stop();
             return;
@@ -94,8 +94,11 @@ impl ProtonBridgeManager {
 
         self.stop();
 
-        let spawned = try_spawn_in_container(detected, &bridge_exe, bridge_port)
-            .or_else(|_| try_spawn_runinprefix(detected, &bridge_exe, bridge_port));
+        let Some(bridge_exe) = self.bridge_exe.as_deref() else {
+            return;
+        };
+        let spawned = try_spawn_in_container(detected, bridge_exe, bridge_port)
+            .or_else(|_| try_spawn_runinprefix(detected, bridge_exe, bridge_port));
 
         match spawned {
             Ok(child) => {

@@ -18,6 +18,23 @@ use serde::{
     Serialize,
 };
 
+/// Validated connection parameters for an active, paired PC relay daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanTarget {
+    pub host: String,
+    pub port: u16,
+    pub token: String,
+    pub device_name: String,
+}
+
+/// Desired LAN connection lifecycle state derived from [`DeckConfig`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LanDesiredState {
+    Disabled,
+    NotPaired,
+    Connect(LanTarget),
+}
+
 /// Persistent JSON configuration stored in `DECKY_PLUGIN_SETTINGS_DIR/settings.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -104,10 +121,36 @@ impl DeckConfig {
             && self.auth_token.as_deref().is_some_and(|t| !t.is_empty())
     }
 
+    /// Derives the desired LAN connection state from this configuration.
+    #[must_use]
+    pub fn lan_desired_state(&self) -> LanDesiredState {
+        if !self.enabled {
+            return LanDesiredState::Disabled;
+        }
+        if let Some(host) = self.pc_host.as_deref().filter(|h| !h.is_empty())
+            && let Some(token) = self.auth_token.as_deref().filter(|t| !t.is_empty())
+        {
+            return LanDesiredState::Connect(LanTarget {
+                host: host.to_owned(),
+                port: self.pc_port,
+                token: token.to_owned(),
+                device_name: self.device_name.clone(),
+            });
+        }
+        LanDesiredState::NotPaired
+    }
+
+    /// Returns the loopback bridge port when the local IPC listeners should be active.
+    #[must_use]
+    pub fn ipc_bridge_listen_port(&self) -> Option<u16> {
+        (self.enabled && self.ipc_tunnel_enabled && self.is_paired())
+            .then_some(self.ipc_bridge_port)
+    }
+
     /// Loads `settings.json` from `settings_dir`, creating defaults if absent.
     pub fn load_or_create(settings_dir: &Path) -> Result<Self> {
         let path = settings_dir.join("settings.json");
-        if path.exists() {
+        if path.try_exists()? {
             let text = fs::read_to_string(&path)
                 .with_context(|| format!("failed to read {}", path.display()))?;
             let mut cfg: Self = serde_json::from_str(&text)

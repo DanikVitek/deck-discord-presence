@@ -1,7 +1,11 @@
 use core::time::Duration;
+use std::path::Path;
 use std::sync::Arc;
 
-use deck_discord_deck::config::DeckConfig;
+use deck_discord_deck::config::{
+    DeckConfig,
+    LanDesiredState,
+};
 use deck_discord_deck::ipc_listener::{
     IpcRegistry,
     run_ipc_listeners,
@@ -158,15 +162,16 @@ async fn end_to_end_pairing_stub_and_ipc_relay() {
     let (to_lan_tx, to_lan_rx) = mpsc::channel::<Frame>(64);
 
     let deck_sock = tmp.path().join("deck-discord-ipc-0");
+    let (_lan_tx, lan_rx) = tokio::sync::watch::channel(deck_cfg.lan_desired_state());
     let lan_task = tokio::spawn(run_connection_loop(
-        deck_cfg,
+        lan_rx,
         Arc::clone(&deck_state),
         Arc::clone(&registry),
         to_lan_rx,
         shutdown.child_token(),
     ));
     let ipc_task = tokio::spawn(run_ipc_listeners(
-        deck_sock.clone(),
+        Arc::<Path>::from(deck_sock.as_path()),
         0,
         Arc::clone(&registry),
         to_lan_tx.clone(),
@@ -402,8 +407,9 @@ async fn end_to_end_rpc_fallback_for_empty_executables() {
     let deck_state = DeckState::new(&deck_cfg, String::new(), false);
     let registry = IpcRegistry::new();
     let (to_lan_tx, to_lan_rx) = mpsc::channel::<Frame>(64);
+    let (_lan_tx, lan_rx) = tokio::sync::watch::channel(deck_cfg.lan_desired_state());
     let lan_task = tokio::spawn(run_connection_loop(
-        deck_cfg,
+        lan_rx,
         Arc::clone(&deck_state),
         registry,
         to_lan_rx,
@@ -470,6 +476,187 @@ async fn end_to_end_rpc_fallback_for_empty_executables() {
         .await
         .expect("rpc server timed out")
         .expect("rpc server panicked");
+
+    shutdown.cancel();
+    let _ = lan_task.await;
+    let _ = pc_task.await;
+}
+
+async fn wait_for_watch<T>(
+    rx: &mut tokio::sync::watch::Receiver<T>,
+    predicate: impl Fn(&T) -> bool,
+    label: &str,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if predicate(&rx.borrow()) {
+                return Ok(());
+            }
+            rx.changed()
+                .await
+                .map_err(|err| anyhow::anyhow!("watch closed waiting for {label}: {err}"))?;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out waiting for {label}"))?
+}
+
+async fn wait_for_deck_state(
+    rx: &mut tokio::sync::watch::Receiver<deck_discord_deck::DeckStateSnapshot>,
+    target: ConnectionState,
+) -> anyhow::Result<()> {
+    wait_for_watch(rx, |s| s.connection_state == target, "deck state").await
+}
+
+async fn spawn_transition_pc(
+    tmp: &std::path::Path,
+    shutdown: &CancellationToken,
+) -> anyhow::Result<(
+    u16,
+    String,
+    Arc<DaemonState>,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+)> {
+    let fake_stub = tmp.join("fake-stub");
+    std::fs::write(&fake_stub, "#!/bin/sh\nsleep 5\n")?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_stub, std::fs::Permissions::from_mode(0o755))?;
+    }
+
+    let db_json = r#"[{"id":"88888","name":"Test Transition Game","aliases":[],"executables":[{"name":"trans/game.exe","os":"win32","is_launcher":false}],"third_party_skus":[{"distributor":"steam","id":"77777"}]}]"#;
+    let db = DetectableDb::from_json_bytes(db_json.as_bytes())?;
+    let pc_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let pc_port = pc_listener.local_addr()?.port();
+
+    let pc_state = DaemonState::new(
+        "pc-test".to_owned(),
+        "test-pc".to_owned(),
+        pc_port,
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+        db.len(),
+        false,
+    );
+    let pin = pc_state.open_pairing_window(Duration::from_secs(60));
+    let pc_ctx = Arc::new(ServerContext {
+        state: Arc::clone(&pc_state),
+        db: Arc::new(RwLock::new(db)),
+        stub_manager: Arc::new(Mutex::new(StubManager::new(
+            tmp.join("stubs"),
+            StubMode::Isolated,
+            Some(fake_stub),
+        ))),
+        rpc_presence: Arc::new(tokio::sync::Mutex::new(RpcPresenceManager::new())),
+        custom_mappings: HashMap::new(),
+        discord_ipc_override: None,
+        heartbeat_timeout: Duration::from_secs(10),
+        cache_dir: tmp.to_path_buf(),
+    });
+    let pc_task = tokio::spawn(run_tcp_listener(
+        pc_listener,
+        pc_ctx,
+        shutdown.child_token(),
+    ));
+    Ok((pc_port, pin, pc_state, pc_task))
+}
+
+#[tokio::test]
+async fn lan_connection_loop_transitions_across_desired_states() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let shutdown = CancellationToken::new();
+    let (pc_port, pin, pc_state, pc_task) = spawn_transition_pc(tmp.path(), &shutdown)
+        .await
+        .expect("spawn pc");
+    let paired = pair_with_pc("127.0.0.1", pc_port, &pin, "Steam Deck Test")
+        .await
+        .expect("pair with pc");
+
+    let deck_cfg = DeckConfig {
+        enabled: true,
+        pc_host: None,
+        pc_port,
+        auth_token: None,
+        device_name: "Steam Deck Test".to_owned(),
+        ..DeckConfig::default()
+    };
+    let deck_state = DeckState::new(&deck_cfg, String::new(), false);
+    let (to_lan_tx, to_lan_rx) = mpsc::channel::<Frame>(16);
+    let (lan_tx, lan_rx) = tokio::sync::watch::channel(deck_cfg.lan_desired_state());
+    let lan_task = tokio::spawn(run_connection_loop(
+        lan_rx,
+        Arc::clone(&deck_state),
+        IpcRegistry::new(),
+        to_lan_rx,
+        shutdown.child_token(),
+    ));
+
+    let mut deck_rx = deck_state.subscribe();
+    let mut pc_rx = pc_state.subscribe();
+    wait_for_deck_state(&mut deck_rx, ConnectionState::NotPaired)
+        .await
+        .expect("starts not paired");
+
+    let connect_state = DeckConfig {
+        pc_host: Some("127.0.0.1".to_owned()),
+        auth_token: Some(paired.auth_token),
+        ..deck_cfg
+    }
+    .lan_desired_state();
+    lan_tx.send(connect_state.clone()).expect("send connect");
+    wait_for_deck_state(&mut deck_rx, ConnectionState::Connected)
+        .await
+        .expect("deck connected");
+    wait_for_watch(&mut pc_rx, |s| s.deck_connected, "pc connected")
+        .await
+        .expect("pc connected");
+
+    let game = GameInfo {
+        app_id: Some(SteamAppId(77_777)),
+        name: "Test Transition Game".to_owned(),
+        install_dir: None,
+        exe_path: "Z:\\steamapps\\common\\Trans\\game.exe".to_owned(),
+        exe_name: "game.exe".to_owned(),
+        is_proton: true,
+        is_non_steam: false,
+        launch_args: vec![],
+    };
+    let start = Frame::client_message(&ClientMessage::GameStarted(game)).expect("encode start");
+    to_lan_tx.send(start).await.expect("send start");
+    wait_for_watch(&mut deck_rx, |s| s.pc_stub_running, "stub active")
+        .await
+        .expect("stub active");
+
+    lan_tx
+        .send(LanDesiredState::Disabled)
+        .expect("send disabled");
+    wait_for_deck_state(&mut deck_rx, ConnectionState::Disabled)
+        .await
+        .expect("deck disabled");
+    wait_for_watch(
+        &mut pc_rx,
+        |s| !s.deck_connected && !s.stub_running,
+        "pc stop",
+    )
+    .await
+    .expect("pc stopped");
+    let snap = deck_state.snapshot();
+    assert!(!snap.pc_stub_running && !snap.pc_rpc_fallback_active);
+    assert_eq!(snap.pc_ipc_active_channels, 0);
+    assert!(snap.pc_matched_game.is_none());
+
+    lan_tx.send(connect_state).expect("reconnect");
+    wait_for_deck_state(&mut deck_rx, ConnectionState::Connected)
+        .await
+        .expect("deck reconnected");
+    lan_tx
+        .send(LanDesiredState::NotPaired)
+        .expect("send NotPaired");
+    wait_for_deck_state(&mut deck_rx, ConnectionState::NotPaired)
+        .await
+        .expect("deck unpaired");
+    wait_for_watch(&mut pc_rx, |s| !s.deck_connected, "pc disconnect")
+        .await
+        .expect("pc disconnected");
 
     shutdown.cancel();
     let _ = lan_task.await;
