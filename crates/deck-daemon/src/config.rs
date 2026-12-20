@@ -1,5 +1,3 @@
-use std::fs;
-use std::io::Write;
 use std::path::Path;
 
 use anyhow::{
@@ -17,6 +15,7 @@ use serde::{
     Deserialize,
     Serialize,
 };
+use tokio::io::AsyncWriteExt;
 
 /// Validated connection parameters for an active, paired PC relay daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,10 +147,11 @@ impl DeckConfig {
     }
 
     /// Loads `settings.json` from `settings_dir`, creating defaults if absent.
-    pub fn load_or_create(settings_dir: &Path) -> Result<Self> {
+    pub async fn load_or_create(settings_dir: &Path) -> Result<Self> {
         let path = settings_dir.join("settings.json");
-        if path.try_exists()? {
-            let text = fs::read_to_string(&path)
+        if tokio::fs::try_exists(&path).await? {
+            let text = tokio::fs::read_to_string(&path)
+                .await
                 .with_context(|| format!("failed to read {}", path.display()))?;
             let mut cfg: Self = serde_json::from_str(&text)
                 .with_context(|| format!("failed to parse {}", path.display()))?;
@@ -159,20 +159,20 @@ impl DeckConfig {
             return Ok(cfg);
         }
         let cfg = Self::default();
-        cfg.save(settings_dir)?;
+        cfg.save(settings_dir).await?;
         Ok(cfg)
     }
 
     /// Persists `settings.json` atomically into `settings_dir` with owner-only permissions.
-    pub fn save(&self, settings_dir: &Path) -> Result<()> {
-        fs::create_dir_all(settings_dir)?;
+    pub async fn save(&self, settings_dir: &Path) -> Result<()> {
+        tokio::fs::create_dir_all(settings_dir).await?;
         let path = settings_dir.join("settings.json");
         let serialized = serde_json::to_vec_pretty(self)?;
-        write_private_file(&path, &serialized)
+        write_private_file(&path, &serialized).await
     }
 }
 
-fn write_private_file(path: &Path, content: &[u8]) -> Result<()> {
+async fn write_private_file(path: &Path, content: &[u8]) -> Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path
         .file_name()
@@ -181,37 +181,40 @@ fn write_private_file(path: &Path, content: &[u8]) -> Result<()> {
     let nonce = auth::generate_nonce_hex();
     let tmp_path = parent.join(format!(".{file_name}.{}.tmp", &nonce[..12]));
 
-    let write_res = (|| -> Result<()> {
-        let mut options = fs::OpenOptions::new();
+    let write_res = async {
+        let mut options = tokio::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
+        options.mode(0o600);
         let mut file = options
             .open(&tmp_path)
+            .await
             .with_context(|| format!("failed to create temporary file {}", tmp_path.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .await
                 .with_context(|| {
                     format!("failed to restrict permissions on {}", tmp_path.display())
                 })?;
         }
         file.write_all(content)
+            .await
             .with_context(|| format!("failed to write temporary file {}", tmp_path.display()))?;
         file.sync_all()
+            .await
             .with_context(|| format!("failed to sync temporary file {}", tmp_path.display()))?;
         drop(file);
-        fs::rename(&tmp_path, path)
+        tokio::fs::rename(&tmp_path, path)
+            .await
             .with_context(|| format!("failed to replace {}", path.display()))?;
         Ok(())
-    })();
+    }
+    .await;
 
     if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = tokio::fs::remove_file(&tmp_path).await;
     }
     write_res
 }
@@ -221,7 +224,7 @@ fn default_device_name() -> String {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| {
-            fs::read_to_string("/etc/hostname")
+            std::fs::read_to_string("/etc/hostname")
                 .ok()
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())

@@ -45,10 +45,7 @@ use deck_discord_pc::tray::{
     spawn_tray,
 };
 use deck_discord_protocol::auth;
-use parking_lot::{
-    Mutex,
-    RwLock,
-};
+use parking_lot::RwLock;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{
@@ -195,7 +192,7 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Commands::Config { action } => handle_config(&config_path, action),
+        Commands::Config { action } => handle_config(&config_path, action).await,
     }
 }
 
@@ -217,19 +214,19 @@ fn handle_autostart(action: AutostartAction) -> Result<()> {
     Ok(())
 }
 
-fn handle_config(config_path: &Path, action: ConfigAction) -> Result<()> {
+async fn handle_config(config_path: &Path, action: ConfigAction) -> Result<()> {
     match action {
         ConfigAction::Path => {
             println!("{}", config_path.display());
         }
         ConfigAction::ShowToken => {
-            let cfg = PcConfig::load_or_create(config_path)?;
+            let cfg = PcConfig::load_or_create(config_path).await?;
             println!("{}", cfg.auth_token);
         }
         ConfigAction::ResetToken => {
-            let mut cfg = PcConfig::load_or_create(config_path)?;
+            let mut cfg = PcConfig::load_or_create(config_path).await?;
             cfg.auth_token = auth::generate_token_hex();
-            cfg.save(config_path)?;
+            cfg.save(config_path).await?;
             println!("Auth token rotated. Re-pair your Steam Deck to reconnect.");
         }
     }
@@ -252,16 +249,19 @@ async fn run_daemon(
     open_pair_on_start: bool,
     no_tray: bool,
 ) -> Result<()> {
-    let config = PcConfig::load_or_create(config_path)?;
+    let config = PcConfig::load_or_create(config_path).await?;
     let data_dir = PcConfig::default_data_dir()?;
     let stubs_root = data_dir.join("stubs");
     let db = DetectableDb::load_or_fetch(&data_dir, config.detectable_db_ttl_hours).await?;
     let initial_db_count = db.len();
-    let autostart_enabled = autostart::is_any_enabled();
+    let autostart_enabled = tokio::task::spawn_blocking(autostart::is_any_enabled)
+        .await
+        .unwrap_or(false);
+    let hostname = config.effective_hostname().await;
 
     let state = DaemonState::new(
         config.pc_id.clone(),
-        config.effective_hostname(),
+        hostname.clone(),
         config.tcp_port,
         config.auth_token.clone(),
         initial_db_count,
@@ -276,7 +276,7 @@ async fn run_daemon(
     }
 
     let db = Arc::new(RwLock::new(db));
-    let stub_manager = Arc::new(Mutex::new(StubManager::new(
+    let stub_manager = Arc::new(tokio::sync::Mutex::new(StubManager::new(
         stubs_root,
         config.stub_mode.clone(),
         config.stub_binary_override.clone(),
@@ -342,7 +342,7 @@ async fn run_daemon(
     };
 
     info!(
-        hostname = %config.effective_hostname(),
+        hostname = %hostname,
         config = %config_path.display(),
         tcp_port = config.tcp_port,
         discovery_port = config.discovery_port,
@@ -376,19 +376,26 @@ async fn run_daemon(
                         }
                     },
                     TrayAction::ToggleAutostart => {
-                        let current = autostart::is_any_enabled();
-                        let res = if current {
-                            autostart::disable_all()
-                        } else {
-                            autostart::enable(AutostartMode::Systemd)
-                        };
-                        match res {
-                            Ok(()) => {
+                        let outcome = tokio::task::spawn_blocking(|| {
+                            let current = autostart::is_any_enabled();
+                            let res = if current {
+                                autostart::disable_all()
+                            } else {
+                                autostart::enable(AutostartMode::Systemd)
+                            };
+                            (current, res)
+                        })
+                        .await;
+                        match outcome {
+                            Ok((current, Ok(()))) => {
                                 state.update_snapshot(|s| s.autostart_enabled = !current);
-                            },
-                            Err(err) => {
+                            }
+                            Ok((_current, Err(err))) => {
                                 warn!(error = %err, "failed toggling auto-start from tray");
-                            },
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "auto-start toggle task failed");
+                            }
                         }
                     },
                     TrayAction::Quit => {
@@ -413,7 +420,7 @@ async fn run_daemon(
     }
 
     shutdown.cancel();
-    stub_manager.lock().stop_stub();
+    stub_manager.lock().await.stop_stub().await;
     rpc_presence.lock().await.stop().await;
     let _ = server_task.await;
     let _ = control_task.await;

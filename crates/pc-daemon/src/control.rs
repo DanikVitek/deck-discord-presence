@@ -103,7 +103,8 @@ pub async fn send_command(runtime_dir: &Path, cmd: &ControlCommand) -> Result<Co
         }
         windows => {
             let port_path = runtime_dir.join(CONTROL_PORT_FILE);
-            let port_str = std::fs::read_to_string(&port_path)
+            let port_str = tokio::fs::read_to_string(&port_path)
+                .await
                 .with_context(|| "no running deck-discord-pc daemon found")?;
             let port: u16 = port_str
                 .trim()
@@ -214,21 +215,21 @@ async fn run_unix_control_server(
 ) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    std::fs::create_dir_all(runtime_dir)?;
+    tokio::fs::create_dir_all(runtime_dir).await?;
     let sock_path = runtime_dir.join(CONTROL_SOCK_NAME);
-    if sock_path.exists() {
-        let _ = std::fs::remove_file(&sock_path);
+    if tokio::fs::try_exists(&sock_path).await.unwrap_or(false) {
+        let _ = tokio::fs::remove_file(&sock_path).await;
     }
 
     let listener = tokio::net::UnixListener::bind(&sock_path)
         .with_context(|| format!("failed to bind control socket {}", sock_path.display()))?;
-    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
+    tokio::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).await?;
     debug!(path = %sock_path.display(), "PC local control socket listening");
 
     loop {
         tokio::select! {
             () = shutdown.cancelled() => {
-                let _ = std::fs::remove_file(&sock_path);
+                let _ = tokio::fs::remove_file(&sock_path).await;
                 return Ok(());
             },
             accepted = listener.accept() => {
@@ -254,17 +255,17 @@ async fn run_windows_control_server(
     actions_tx: mpsc::Sender<ControlAction>,
     shutdown: CancellationToken,
 ) -> Result<()> {
-    std::fs::create_dir_all(runtime_dir)?;
+    tokio::fs::create_dir_all(runtime_dir).await?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
     let port_path = runtime_dir.join(CONTROL_PORT_FILE);
-    std::fs::write(&port_path, port.to_string())?;
+    tokio::fs::write(&port_path, port.to_string()).await?;
     debug!(port, "PC local control endpoint listening");
 
     loop {
         tokio::select! {
             () = shutdown.cancelled() => {
-                let _ = std::fs::remove_file(&port_path);
+                let _ = tokio::fs::remove_file(&port_path).await;
                 return Ok(());
             },
             accepted = listener.accept() => {

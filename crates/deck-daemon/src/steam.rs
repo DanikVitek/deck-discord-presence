@@ -91,6 +91,13 @@ impl SteamLibraryIndex {
         index
     }
 
+    /// Loads Steam library metadata on Tokio's blocking thread pool.
+    pub async fn load_from_home_async(home: PathBuf) -> Self {
+        tokio::task::spawn_blocking(move || Self::load_from_home(&home))
+            .await
+            .unwrap_or_default()
+    }
+
     /// Inserts or replaces an app manifest in the index.
     pub fn insert_manifest(&mut self, manifest: SteamAppManifest) {
         self.by_install_dir

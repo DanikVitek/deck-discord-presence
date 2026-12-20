@@ -26,19 +26,20 @@ use deck_discord_deck::lan_client::{
     pair_with_pc,
     run_connection_loop,
 };
-use deck_discord_deck::proc_watcher::scan_running_game;
+use deck_discord_deck::proc_watcher::{
+    GameEvent,
+    spawn_game_watcher,
+};
 use deck_discord_deck::proton_bridge::ProtonBridgeManager;
 use deck_discord_deck::state::{
     ConfigView,
     DeckState,
 };
-use deck_discord_deck::steam::SteamLibraryIndex;
 use deck_discord_protocol::{
     ClientMessage,
     Frame,
 };
 use directories::ProjectDirs;
-use parking_lot::RwLock;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::io::{
@@ -132,21 +133,18 @@ async fn main() -> Result<()> {
         },
         Cow::Owned,
     );
-    let config = DeckConfig::load_or_create(&settings_dir)?;
+    let config = DeckConfig::load_or_create(&settings_dir).await?;
     let data_dir = project_dirs
         .as_ref()
         .map_or(&*settings_dir, ProjectDirs::data_local_dir);
     let _ = cli.log_dir;
 
-    let bridge_mgr = Arc::new(RwLock::new(ProtonBridgeManager::new(
-        cli.plugin_dir.as_deref(),
-        data_dir,
-        config.ipc_bridge_port,
-    )));
-    let (launch_option, bridge_available) = {
-        let guard = bridge_mgr.read();
-        (guard.launch_option_command(), guard.is_available())
-    };
+    let mgr =
+        ProtonBridgeManager::new(cli.plugin_dir.as_deref(), data_dir, config.ipc_bridge_port).await;
+    let launch_option = mgr.launch_option_command();
+    let bridge_available = mgr.is_available();
+    let launch_option_arc = Arc::<str>::from(launch_option.as_str());
+    let bridge_mgr = Arc::new(tokio::sync::Mutex::new(mgr));
 
     let state = DeckState::new(&config, launch_option, bridge_available);
     let registry = IpcRegistry::new();
@@ -177,13 +175,17 @@ async fn main() -> Result<()> {
         unix_socket_path,
         to_lan_tx,
         bridge_mgr,
+        launch_option: launch_option_arc,
         ipc_worker: None,
         shutdown,
     };
     runtime.sync_ipc_worker().await;
 
-    // Spawn /proc watcher loop (game detection + Proton auto-bridge trigger).
-    let watcher_task = tokio::spawn(run_proc_watcher_loop(
+    // Spawn /proc watcher producer and bounded-channel event consumer loop.
+    let (game_events_rx, watcher_task) =
+        spawn_game_watcher(config_rx.clone(), runtime.shutdown.child_token());
+    let event_loop_task = tokio::spawn(run_game_event_loop(
+        game_events_rx,
         config_rx,
         Arc::clone(&runtime.state),
         runtime.to_lan_tx.clone(),
@@ -270,8 +272,9 @@ async fn main() -> Result<()> {
         worker.cancel_and_wait().await;
     }
     let _ = lan_task.await;
-    runtime.bridge_mgr.write().stop();
     let _ = watcher_task.await;
+    let _ = event_loop_task.await;
+    runtime.bridge_mgr.lock().await.stop().await;
     Ok(())
 }
 
@@ -297,7 +300,8 @@ struct DaemonRuntime {
     registry: Arc<IpcRegistry>,
     unix_socket_path: Arc<Path>,
     to_lan_tx: mpsc::Sender<Frame>,
-    bridge_mgr: Arc<RwLock<ProtonBridgeManager>>,
+    bridge_mgr: Arc<tokio::sync::Mutex<ProtonBridgeManager>>,
+    launch_option: Arc<str>,
     ipc_worker: Option<IpcWorker>,
     shutdown: CancellationToken,
 }
@@ -346,15 +350,13 @@ impl DaemonRuntime {
     async fn apply_config_change(&mut self) {
         let should_run_bridge =
             self.config.enabled && self.config.ipc_tunnel_enabled && self.config.proton_auto_bridge;
-        let new_launch_opt = {
-            let mut mgr = self.bridge_mgr.upgradable_read();
-            mgr.update_port(self.config.ipc_bridge_port);
-            let launch_opt = mgr.launch_option_command();
+        {
+            let mut mgr = self.bridge_mgr.lock().await;
+            mgr.update_port(self.config.ipc_bridge_port).await;
             if !should_run_bridge {
-                mgr.with_upgraded(ProtonBridgeManager::stop);
+                mgr.stop().await;
             }
-            launch_opt
-        };
+        }
         self.state.update(|s| {
             let preserve_peer_meta =
                 self.config.pc_host.is_some() && s.config.pc_host == self.config.pc_host;
@@ -369,7 +371,6 @@ impl DaemonRuntime {
             if s.config.pc_os.is_none() {
                 s.config.pc_os = prev_os;
             }
-            s.proton_launch_option = new_launch_opt;
         });
         let _ = self.config_tx.send(Arc::new(self.config.clone()));
         let desired = self.config.lan_desired_state();
@@ -407,8 +408,7 @@ impl DaemonRuntime {
                 RpcOutbound::ok(req.id, json!({ "requested": true }))
             }
             "get_launch_option_cmd" => {
-                let cmd = self.bridge_mgr.read().launch_option_command();
-                RpcOutbound::ok(req.id, json!({ "command": cmd }))
+                RpcOutbound::ok(req.id, json!({ "command": &*self.launch_option }))
             }
             "shutdown" => RpcOutbound::ok(req.id, json!({ "ok": true })),
             other => RpcOutbound::err(req.id, format!("unknown method `{other}`")),
@@ -435,7 +435,7 @@ impl DaemonRuntime {
                 self.config.pc_os = Some(paired.pc_os);
                 self.config.auth_token = Some(paired.auth_token);
                 self.config.enabled = true;
-                if let Err(err) = self.config.save(&self.settings_dir) {
+                if let Err(err) = self.config.save(&self.settings_dir).await {
                     return RpcOutbound::err(id, err.to_string());
                 }
                 self.apply_config_change().await;
@@ -458,7 +458,7 @@ impl DaemonRuntime {
         self.config.pc_port = params.port;
         self.config.auth_token = Some(params.token);
         self.config.enabled = true;
-        if let Err(err) = self.config.save(&self.settings_dir) {
+        if let Err(err) = self.config.save(&self.settings_dir).await {
             return RpcOutbound::err(id, err.to_string());
         }
         self.apply_config_change().await;
@@ -470,7 +470,7 @@ impl DaemonRuntime {
         self.config.pc_hostname = None;
         self.config.pc_os = None;
         self.config.auth_token = None;
-        if let Err(err) = self.config.save(&self.settings_dir) {
+        if let Err(err) = self.config.save(&self.settings_dir).await {
             return RpcOutbound::err(id, err.to_string());
         }
         self.state.update(|s| {
@@ -512,7 +512,7 @@ impl DaemonRuntime {
             self.config.device_name = v;
         }
         self.config.sanitize();
-        if let Err(err) = self.config.save(&self.settings_dir) {
+        if let Err(err) = self.config.save(&self.settings_dir).await {
             return RpcOutbound::err(id, err.to_string());
         }
         self.apply_config_change().await;
@@ -520,98 +520,91 @@ impl DaemonRuntime {
     }
 }
 
-async fn run_proc_watcher_loop(
+async fn run_game_event_loop(
+    mut events_rx: mpsc::Receiver<GameEvent>,
     mut config_rx: watch::Receiver<Arc<DeckConfig>>,
     state: Arc<DeckState>,
     to_lan_tx: mpsc::Sender<Frame>,
-    bridge_mgr: Arc<RwLock<ProtonBridgeManager>>,
+    bridge_mgr: Arc<tokio::sync::Mutex<ProtonBridgeManager>>,
     shutdown: CancellationToken,
 ) {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let mut steam_index = home
-        .as_deref()
-        .map_or_default(SteamLibraryIndex::load_from_home);
-    let mut last_refresh = tokio::time::Instant::now();
-    let mut last_game_key: Option<(u32, String)> = None;
-
     loop {
-        let cfg = Arc::clone(&config_rx.borrow_and_update());
-        let poll = Duration::from_millis(cfg.poll_interval_ms.clamp(1000, 5000));
-
-        let woke_for_config = tokio::select! {
+        tokio::select! {
             () = shutdown.cancelled() => break,
             changed = config_rx.changed() => {
                 if changed.is_err() {
                     break;
                 }
-                true
+                let cfg = Arc::clone(&config_rx.borrow_and_update());
+                if !(cfg.enabled && cfg.ipc_tunnel_enabled && cfg.proton_auto_bridge) {
+                    bridge_mgr.lock().await.stop().await;
+                }
             },
-            () = tokio::time::sleep(poll) => false,
-        };
-
-        let cfg = if woke_for_config {
-            Arc::clone(&config_rx.borrow_and_update())
-        } else {
-            cfg
-        };
-
-        if last_refresh.elapsed() > Duration::from_secs(60)
-            && let Some(ref home_dir) = home
-        {
-            steam_index = SteamLibraryIndex::load_from_home(home_dir);
-            last_refresh = tokio::time::Instant::now();
-        }
-
-        let detected = scan_running_game(&steam_index, &cfg.ignored_exes);
-        match detected {
-            Some(proc_info) => {
-                let is_new = last_game_key.as_ref().is_none_or(|(pid, exe_path)| {
-                    *pid != proc_info.pid || exe_path != &proc_info.game.exe_path
-                });
-
-                if cfg.enabled && cfg.ipc_tunnel_enabled && cfg.proton_auto_bridge {
-                    bridge_mgr
-                        .write()
-                        .ensure_for_game(&proc_info, cfg.ipc_bridge_port);
-                } else {
-                    bridge_mgr.write().stop();
-                }
-
-                if is_new {
-                    info!(game = %proc_info.game.name, exe = %proc_info.game.exe_name, proton = proc_info.game.is_proton, "detected running game");
-                    last_game_key = Some((proc_info.pid, proc_info.game.exe_path.clone()));
-                    let active_game = proc_info.game.clone();
-                    state.update(|s| {
-                        s.active_game = Some(active_game);
-                    });
-                }
-
-                if cfg.enabled && cfg.stub_relay_enabled {
-                    let msg = if is_new {
-                        ClientMessage::GameStarted(proc_info.game)
-                    } else {
-                        ClientMessage::GameHeartbeat(proc_info.game)
-                    };
-                    if let Ok(frame) = Frame::client_message(&msg) {
-                        let _ = to_lan_tx.send(frame).await;
+            maybe_event = events_rx.recv() => {
+                let Some(event) = maybe_event else { break };
+                let cfg = Arc::clone(&config_rx.borrow_and_update());
+                match event {
+                    GameEvent::Started(proc_info) => {
+                        info!(
+                            game = %proc_info.game.name,
+                            exe = %proc_info.game.exe_name,
+                            proton = proc_info.game.is_proton,
+                            "detected running game"
+                        );
+                        if cfg.enabled && cfg.ipc_tunnel_enabled && cfg.proton_auto_bridge {
+                            bridge_mgr
+                                .lock()
+                                .await
+                                .ensure_for_game(&proc_info, cfg.ipc_bridge_port)
+                                .await;
+                        } else {
+                            bridge_mgr.lock().await.stop().await;
+                        }
+                        let active_game = proc_info.game.clone();
+                        state.update(|s| {
+                            s.active_game = Some(active_game);
+                        });
+                        if cfg.enabled
+                            && cfg.stub_relay_enabled
+                            && let Ok(frame) =
+                                Frame::client_message(&ClientMessage::GameStarted(proc_info.game))
+                        {
+                            let _ = to_lan_tx.send(frame).await;
+                        }
+                    }
+                    GameEvent::Heartbeat(proc_info) => {
+                        if cfg.enabled && cfg.ipc_tunnel_enabled && cfg.proton_auto_bridge {
+                            bridge_mgr
+                                .lock()
+                                .await
+                                .ensure_for_game(&proc_info, cfg.ipc_bridge_port)
+                                .await;
+                        } else {
+                            bridge_mgr.lock().await.stop().await;
+                        }
+                        if cfg.enabled
+                            && cfg.stub_relay_enabled
+                            && let Ok(frame) =
+                                Frame::client_message(&ClientMessage::GameHeartbeat(proc_info.game))
+                        {
+                            let _ = to_lan_tx.send(frame).await;
+                        }
+                    }
+                    GameEvent::Stopped => {
+                        info!("detected game exit");
+                        bridge_mgr.lock().await.stop().await;
+                        state.update(|s| {
+                            s.active_game = None;
+                        });
+                        if cfg.enabled
+                            && cfg.stub_relay_enabled
+                            && let Ok(frame) = Frame::client_message(&ClientMessage::GameStopped)
+                        {
+                            let _ = to_lan_tx.send(frame).await;
+                        }
                     }
                 }
-            }
-            None => {
-                if last_game_key.take().is_some() {
-                    info!("detected game exit");
-                    bridge_mgr.write().stop();
-                    state.update(|s| {
-                        s.active_game = None;
-                    });
-                    if cfg.enabled
-                        && cfg.stub_relay_enabled
-                        && let Ok(frame) = Frame::client_message(&ClientMessage::GameStopped)
-                    {
-                        let _ = to_lan_tx.send(frame).await;
-                    }
-                }
-            }
+            },
         }
     }
 }

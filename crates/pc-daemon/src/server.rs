@@ -21,10 +21,7 @@ use deck_discord_protocol::{
     write_frame,
 };
 use hashbrown::HashMap;
-use parking_lot::{
-    Mutex,
-    RwLock,
-};
+use parking_lot::RwLock;
 use tokio::io::{
     AsyncReadExt,
     AsyncWriteExt,
@@ -56,7 +53,7 @@ const MAX_IPC_CHANNELS: usize = 64;
 pub struct ServerContext {
     pub state: Arc<DaemonState>,
     pub db: Arc<RwLock<DetectableDb>>,
-    pub stub_manager: Arc<Mutex<StubManager>>,
+    pub stub_manager: Arc<tokio::sync::Mutex<StubManager>>,
     pub rpc_presence: Arc<tokio::sync::Mutex<RpcPresenceManager>>,
     pub custom_mappings: HashMap<String, CustomGameMapping>,
     pub discord_ipc_override: Option<PathBuf>,
@@ -87,7 +84,7 @@ pub async fn run_tcp_listener(
     loop {
         tokio::select! {
             () = shutdown.cancelled() => {
-                ctx.stub_manager.lock().stop_stub();
+                ctx.stub_manager.lock().await.stop_stub().await;
                 ctx.rpc_presence.lock().await.stop().await;
                 return Ok(());
             },
@@ -324,7 +321,7 @@ async fn handle_connection(
 
     ipc_channels.clear();
     if ctx.state.end_session(session_id) {
-        ctx.stub_manager.lock().stop_stub();
+        ctx.stub_manager.lock().await.stop_stub().await;
         ctx.rpc_presence.lock().await.stop().await;
     }
     drop(out_tx);
@@ -364,7 +361,12 @@ async fn apply_active_game(
     {
         if matched_game.relative_exe_path.is_some() {
             ctx.rpc_presence.lock().await.stop().await;
-            let start_result = ctx.stub_manager.lock().start_stub(&matched_game, game);
+            let start_result = ctx
+                .stub_manager
+                .lock()
+                .await
+                .start_stub(&matched_game, game)
+                .await;
             match start_result {
                 Ok(path) => (
                     Some(matched_game.name),
@@ -385,7 +387,7 @@ async fn apply_active_game(
                 }
             }
         } else if let Some(ref app_id) = matched_game.discord_app_id {
-            ctx.stub_manager.lock().stop_stub();
+            ctx.stub_manager.lock().await.stop_stub().await;
             let rpc_active = if has_sdk_ipc {
                 ctx.rpc_presence.lock().await.pause_for_sdk_ipc().await;
                 false
@@ -421,12 +423,12 @@ async fn apply_active_game(
                 rpc_active,
             )
         } else {
-            ctx.stub_manager.lock().stop_stub();
+            ctx.stub_manager.lock().await.stop_stub().await;
             ctx.rpc_presence.lock().await.stop().await;
             (Some(matched_game.name), None, None, false, false)
         }
     } else {
-        ctx.stub_manager.lock().stop_stub();
+        ctx.stub_manager.lock().await.stop_stub().await;
         ctx.rpc_presence.lock().await.stop().await;
         (None, None, None, false, false)
     };
@@ -443,7 +445,7 @@ async fn apply_active_game(
 }
 
 async fn stop_active_game(ctx: &ServerContext, out_tx: &mpsc::Sender<Frame>) {
-    ctx.stub_manager.lock().stop_stub();
+    ctx.stub_manager.lock().await.stop_stub().await;
     ctx.rpc_presence.lock().await.stop().await;
     ctx.state.update_snapshot(|s| {
         s.deck_game_name = None;

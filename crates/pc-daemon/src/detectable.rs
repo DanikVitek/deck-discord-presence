@@ -1,5 +1,4 @@
 use core::time::Duration;
-use std::fs;
 use std::path::Path;
 use std::time::{
     SystemTime,
@@ -174,10 +173,17 @@ impl DetectableDb {
         let db_path = cache_dir.join("detectable.json");
         let meta_path = cache_dir.join("detectable.meta.json");
 
-        if db_path.exists() && is_cache_fresh(&meta_path, ttl_hours) {
-            match fs::read(&db_path)
-                .and_then(|bytes| Self::from_json_bytes(&bytes).map_err(std::io::Error::other))
-            {
+        if tokio::fs::try_exists(&db_path).await.unwrap_or(false)
+            && is_cache_fresh(&meta_path, ttl_hours).await
+        {
+            let loaded = match tokio::fs::read(&db_path).await {
+                Ok(bytes) => tokio::task::spawn_blocking(move || Self::from_json_bytes(&bytes))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|res| res),
+                Err(err) => Err(err.into()),
+            };
+            match loaded {
                 Ok(db) => {
                     info!(count = db.len(), path = %db_path.display(), "loaded cached Discord detectable DB");
                     return Ok(db);
@@ -191,13 +197,15 @@ impl DetectableDb {
         match Self::fetch_and_save(cache_dir).await {
             Ok(db) => Ok(db),
             Err(fetch_err) => {
-                if db_path.exists() {
+                if tokio::fs::try_exists(&db_path).await.unwrap_or(false) {
                     warn!(
                         error = %fetch_err,
                         "failed to refresh Discord detectable DB; falling back to stale cache"
                     );
-                    let bytes = fs::read(&db_path)?;
-                    Self::from_json_bytes(&bytes)
+                    let bytes = tokio::fs::read(&db_path).await?;
+                    tokio::task::spawn_blocking(move || Self::from_json_bytes(&bytes))
+                        .await
+                        .context("detectable DB parse task failed")?
                 } else {
                     warn!(
                         error = %fetch_err,
@@ -211,7 +219,7 @@ impl DetectableDb {
 
     /// Forces a fresh download of Discord's detectable DB and persists it to `cache_dir`.
     pub async fn fetch_and_save(cache_dir: &Path) -> Result<Self> {
-        fs::create_dir_all(cache_dir)?;
+        tokio::fs::create_dir_all(cache_dir).await?;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
@@ -228,14 +236,17 @@ impl DetectableDb {
             .await
             .context("failed reading detectable DB response body")?;
 
-        let db = Self::from_json_bytes(&bytes)?;
+        let parse_bytes = bytes.clone();
+        let db = tokio::task::spawn_blocking(move || Self::from_json_bytes(&parse_bytes))
+            .await
+            .context("detectable DB parse task failed")??;
         let db_path = cache_dir.join("detectable.json");
         let meta_path = cache_dir.join("detectable.meta.json");
-        fs::write(&db_path, &bytes)?;
+        tokio::fs::write(&db_path, &bytes).await?;
         let meta = CacheMeta {
             fetched_at_unix_secs: now_unix_secs(),
         };
-        fs::write(&meta_path, serde_json::to_vec(&meta)?)?;
+        tokio::fs::write(&meta_path, serde_json::to_vec(&meta)?).await?;
         info!(count = db.len(), path = %db_path.display(), "refreshed Discord detectable DB");
         Ok(db)
     }
@@ -461,8 +472,8 @@ fn now_unix_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn is_cache_fresh(meta_path: &Path, ttl_hours: u64) -> bool {
-    let Ok(bytes) = fs::read(meta_path) else {
+async fn is_cache_fresh(meta_path: &Path, ttl_hours: u64) -> bool {
+    let Ok(bytes) = tokio::fs::read(meta_path).await else {
         return false;
     };
     let Ok(meta) = serde_json::from_slice::<CacheMeta>(&bytes) else {

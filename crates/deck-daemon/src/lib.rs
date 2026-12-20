@@ -20,6 +20,7 @@ pub use config::{
     LanDesiredState,
     LanTarget,
 };
+pub use proc_watcher::GameEvent;
 pub use state::{
     ConnectionState,
     DeckState,

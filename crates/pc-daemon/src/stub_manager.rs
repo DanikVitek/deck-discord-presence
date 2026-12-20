@@ -1,14 +1,9 @@
-use std::fs;
 use std::path::{
     Component,
     Path,
     PathBuf,
 };
-use std::process::{
-    Child,
-    Command,
-    Stdio,
-};
+use std::process::Stdio;
 
 use anyhow::{
     Context,
@@ -18,6 +13,10 @@ use anyhow::{
 use deck_discord_protocol::{
     DiscordAppId,
     GameInfo,
+};
+use tokio::process::{
+    Child,
+    Command,
 };
 use tracing::{
     info,
@@ -75,20 +74,20 @@ impl StubManager {
     }
 
     /// Returns whether a stub child process is currently alive.
-    pub fn is_running(&mut self) -> bool {
+    pub async fn is_running(&mut self) -> bool {
         let Some(active) = self.active.as_mut() else {
             return false;
         };
         if let Ok(None) = active.child.try_wait() {
             true
         } else {
-            self.stop_stub();
+            self.stop_stub().await;
             false
         }
     }
 
     /// Spawns (or replaces) the idle stub process at the target relative path.
-    pub fn start_stub(&mut self, matched: &MatchedGame, game: &GameInfo) -> Result<PathBuf> {
+    pub async fn start_stub(&mut self, matched: &MatchedGame, game: &GameInfo) -> Result<PathBuf> {
         if let Some(active) = self.active.as_mut()
             && active.game_name == matched.name
             && active.discord_app_id == matched.discord_app_id
@@ -97,7 +96,7 @@ impl StubManager {
             return Ok(active.exe_path.clone());
         }
 
-        self.stop_stub();
+        self.stop_stub().await;
 
         let Some(ref raw_rel_path) = matched.relative_exe_path else {
             anyhow::bail!(
@@ -105,22 +104,26 @@ impl StubManager {
                 matched.name
             );
         };
-        let stub_src = self.locate_stub_binary()?;
+        let stub_src = self.locate_stub_binary().await?;
         let rel_path = sanitize_relative_path(raw_rel_path)?;
-        let (target_path, stop_root, created_manifest) = self.prepare_target(&rel_path, game)?;
+        let (target_path, stop_root, created_manifest) =
+            self.prepare_target(&rel_path, game).await?;
 
         if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent)
+            tokio::fs::create_dir_all(parent)
+                .await
                 .with_context(|| format!("failed to create stub directory {}", parent.display()))?;
         }
 
-        if target_path.exists() {
-            fs::remove_file(&target_path).with_context(|| {
-                format!("failed to replace stale stub at {}", target_path.display())
-            })?;
+        if tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
+            tokio::fs::remove_file(&target_path)
+                .await
+                .with_context(|| {
+                    format!("failed to replace stale stub at {}", target_path.display())
+                })?;
         }
 
-        place_stub_binary(&stub_src, &target_path)?;
+        place_stub_binary(&stub_src, &target_path).await?;
 
         let mut cmd = Command::new(&target_path);
         if let Some(ref raw_args) = matched.arguments {
@@ -130,12 +133,13 @@ impl StubManager {
         }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
 
         let child = match cmd.spawn() {
             Ok(child) => child,
             Err(err) => {
-                cleanup_stub_files(&target_path, created_manifest.as_deref(), &stop_root);
+                cleanup_stub_files(&target_path, created_manifest.as_deref(), &stop_root).await;
                 return Err(err).with_context(|| {
                     format!("failed to spawn stub process at {}", target_path.display())
                 });
@@ -144,7 +148,7 @@ impl StubManager {
 
         info!(
             game = %matched.name,
-            pid = child.id(),
+            pid = ?child.id(),
             stub = %target_path.display(),
             "started stub process"
         );
@@ -162,25 +166,25 @@ impl StubManager {
     }
 
     /// Terminates any running stub process and cleans up files we created.
-    pub fn stop_stub(&mut self) {
+    pub async fn stop_stub(&mut self) {
         let Some(mut active) = self.active.take() else {
             return;
         };
         let pid = active.child.id();
-        let _ = active.child.kill();
-        let _ = active.child.wait();
+        let _ = active.child.kill().await;
 
         cleanup_stub_files(
             &active.exe_path,
             active.created_manifest.as_deref(),
             &active.stop_root,
-        );
-        info!(game = %active.game_name, pid, "stopped stub process");
+        )
+        .await;
+        info!(game = %active.game_name, pid = ?pid, "stopped stub process");
     }
 
-    fn locate_stub_binary(&self) -> Result<PathBuf> {
+    async fn locate_stub_binary(&self) -> Result<PathBuf> {
         if let Some(ref override_path) = self.stub_binary_override {
-            if override_path.is_file() {
+            if is_file_async(override_path).await {
                 return Ok(override_path.clone());
             }
             bail!(
@@ -196,7 +200,7 @@ impl StubManager {
             std::env::current_exe().context("failed to determine current executable path")?;
         if let Some(dir) = current_exe.parent() {
             let candidate = dir.join(bin_name);
-            if candidate.is_file() {
+            if is_file_async(&candidate).await {
                 return Ok(candidate);
             }
         }
@@ -206,7 +210,7 @@ impl StubManager {
         )
     }
 
-    fn prepare_target(
+    async fn prepare_target(
         &self,
         rel_path: &Path,
         game: &GameInfo,
@@ -221,14 +225,17 @@ impl StubManager {
             let target_path = target_root.join(rel_path);
             let manifest_path = steamapps.join(format!("appmanifest_{app_id}.acf"));
 
-            if target_root.exists() {
+            if tokio::fs::try_exists(&target_root).await.unwrap_or(false) {
                 warn!(
                     path = %target_root.display(),
                     "real Steam game directory already exists; falling back to isolated stub mode"
                 );
             } else {
-                fs::create_dir_all(&steamapps)?;
-                let created_manifest = if manifest_path.exists() {
+                tokio::fs::create_dir_all(&steamapps).await?;
+                let created_manifest = if tokio::fs::try_exists(&manifest_path)
+                    .await
+                    .unwrap_or(false)
+                {
                     None
                 } else {
                     let manifest = format!(
@@ -236,7 +243,7 @@ impl StubManager {
                         escape_vdf(&game.name),
                         escape_vdf(install_dir),
                     );
-                    fs::write(&manifest_path, manifest)?;
+                    tokio::fs::write(&manifest_path, manifest).await?;
                     Some(manifest_path)
                 };
                 return Ok((target_path, common, created_manifest));
@@ -250,7 +257,14 @@ impl StubManager {
 
 impl Drop for StubManager {
     fn drop(&mut self) {
-        self.stop_stub();
+        if let Some(active) = self.active.take() {
+            drop(active.child);
+            cleanup_stub_files_sync(
+                &active.exe_path,
+                active.created_manifest.as_deref(),
+                &active.stop_root,
+            );
+        }
     }
 }
 
@@ -292,43 +306,74 @@ pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf> {
     Ok(clean)
 }
 
-fn place_stub_binary(src: &Path, dst: &Path) -> Result<()> {
-    if fs::hard_link(src, dst).is_ok() {
+async fn is_file_async(path: &Path) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .is_ok_and(|meta| meta.is_file())
+}
+
+async fn place_stub_binary(src: &Path, dst: &Path) -> Result<()> {
+    if tokio::fs::hard_link(src, dst).await.is_ok() {
         return Ok(());
     }
-    fs::copy(src, dst)
+    tokio::fs::copy(src, dst)
+        .await
         .with_context(|| format!("failed to copy stub binary to {}", dst.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o755);
-        fs::set_permissions(dst, perms)?;
+        let perms = std::fs::Permissions::from_mode(0o755);
+        tokio::fs::set_permissions(dst, perms).await?;
     }
     Ok(())
 }
 
-fn cleanup_stub_files(exe_path: &Path, created_manifest: Option<&Path>, stop_root: &Path) {
-    if exe_path.exists()
-        && let Err(err) = fs::remove_file(exe_path)
+async fn cleanup_stub_files(exe_path: &Path, created_manifest: Option<&Path>, stop_root: &Path) {
+    if tokio::fs::try_exists(exe_path).await.unwrap_or(false)
+        && let Err(err) = tokio::fs::remove_file(exe_path).await
     {
         warn!(error = %err, path = %exe_path.display(), "failed to remove stub binary");
     }
     if let Some(manifest) = created_manifest
-        && manifest.exists()
-        && let Err(err) = fs::remove_file(manifest)
+        && tokio::fs::try_exists(manifest).await.unwrap_or(false)
+        && let Err(err) = tokio::fs::remove_file(manifest).await
     {
         warn!(error = %err, path = %manifest.display(), "failed to remove temporary appmanifest");
     }
-    prune_empty_parents(exe_path, stop_root);
+    prune_empty_parents(exe_path, stop_root).await;
 }
 
-fn prune_empty_parents(file_path: &Path, stop_root: &Path) {
+async fn prune_empty_parents(file_path: &Path, stop_root: &Path) {
     let mut current = file_path.parent();
     while let Some(dir) = current {
         if dir == stop_root || !dir.starts_with(stop_root) {
             break;
         }
-        if fs::remove_dir(dir).is_err() {
+        if tokio::fs::remove_dir(dir).await.is_err() {
+            break;
+        }
+        current = dir.parent();
+    }
+}
+
+fn cleanup_stub_files_sync(exe_path: &Path, created_manifest: Option<&Path>, stop_root: &Path) {
+    if exe_path.exists()
+        && let Err(err) = std::fs::remove_file(exe_path)
+    {
+        warn!(error = %err, path = %exe_path.display(), "failed to remove stub binary");
+    }
+    if let Some(manifest) = created_manifest
+        && manifest.exists()
+        && let Err(err) = std::fs::remove_file(manifest)
+    {
+        warn!(error = %err, path = %manifest.display(), "failed to remove temporary appmanifest");
+    }
+    let mut current = exe_path.parent();
+    while let Some(dir) = current {
+        if dir == stop_root || !dir.starts_with(stop_root) {
+            break;
+        }
+        if std::fs::remove_dir(dir).is_err() {
             break;
         }
         current = dir.parent();
@@ -359,14 +404,18 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn spawns_and_cleans_up_real_stub_binary() {
+    #[tokio::test]
+    async fn spawns_and_cleans_up_real_stub_binary() {
         let dir = tempfile::tempdir().expect("tempdir");
         let stub_bin = dir.path().join("fake-stub");
-        fs::write(&stub_bin, "#!/bin/sh\nsleep 2\n").expect("write stub script");
+        tokio::fs::write(&stub_bin, "#!/bin/sh\nsleep 2\n")
+            .await
+            .expect("write stub script");
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&stub_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+            tokio::fs::set_permissions(&stub_bin, std::fs::Permissions::from_mode(0o755))
+                .await
+                .expect("chmod");
         }
 
         let stubs_root = dir.path().join("stubs");
@@ -389,26 +438,45 @@ mod tests {
             launch_args: vec![],
         };
 
-        let spawned_path = manager.start_stub(&matched, &game).expect("spawn stub");
-        assert!(spawned_path.exists());
+        let spawned_path = manager
+            .start_stub(&matched, &game)
+            .await
+            .expect("spawn stub");
+        assert!(
+            tokio::fs::try_exists(&spawned_path)
+                .await
+                .expect("exists check")
+        );
         assert!(spawned_path.ends_with("testdir/testgame.exe"));
-        assert!(manager.is_running());
+        assert!(manager.is_running().await);
 
-        let pid = manager.active.as_ref().expect("active").child.id();
+        let pid = manager
+            .active
+            .as_ref()
+            .expect("active")
+            .child
+            .id()
+            .expect("pid");
         let mut cmdline = Vec::new();
         for _ in 0..50 {
-            cmdline = fs::read(format!("/proc/{pid}/cmdline")).expect("read cmdline");
+            cmdline = tokio::fs::read(format!("/proc/{pid}/cmdline"))
+                .await
+                .expect("read cmdline");
             if !cmdline.is_empty() {
                 break;
             }
-            std::thread::sleep(core::time::Duration::from_millis(5));
+            tokio::time::sleep(core::time::Duration::from_millis(5)).await;
         }
         let cmdline_str = String::from_utf8_lossy(&cmdline);
         assert!(cmdline_str.contains("testdir/testgame.exe"));
         assert!(cmdline_str.contains("--mode=stub"));
 
-        manager.stop_stub();
-        assert!(!spawned_path.exists());
-        assert!(!manager.is_running());
+        manager.stop_stub().await;
+        assert!(
+            !tokio::fs::try_exists(&spawned_path)
+                .await
+                .expect("exists check")
+        );
+        assert!(!manager.is_running().await);
     }
 }

@@ -136,14 +136,15 @@ pub async fn run_ipc_listeners(
     shutdown: CancellationToken,
 ) -> Result<()> {
     if let Some(parent) = unix_socket_path.parent() {
-        std::fs::create_dir_all(parent)
+        tokio::fs::create_dir_all(parent)
+            .await
             .with_context(|| format!("failed creating runtime directory {}", parent.display()))?;
     }
 
     // Only remove an existing path if it is actually a stale socket.
-    if let Ok(meta) = std::fs::symlink_metadata(&unix_socket_path) {
+    if let Ok(meta) = tokio::fs::symlink_metadata(&unix_socket_path).await {
         if meta.file_type().is_socket() {
-            let _ = std::fs::remove_file(&unix_socket_path);
+            let _ = tokio::fs::remove_file(&unix_socket_path).await;
         } else {
             anyhow::bail!(
                 "refusing to overwrite non-socket file at {}",
@@ -158,7 +159,8 @@ pub async fn run_ipc_listeners(
             unix_socket_path.display()
         )
     })?;
-    let _ = std::fs::set_permissions(&unix_socket_path, std::fs::Permissions::from_mode(0o600));
+    let _ =
+        tokio::fs::set_permissions(&unix_socket_path, std::fs::Permissions::from_mode(0o600)).await;
 
     let bridge_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, bridge_port));
     let tcp_listener = TcpListener::bind(bridge_addr).await.with_context(|| {
@@ -206,7 +208,7 @@ pub async fn run_ipc_listeners(
     }
 
     registry.close_all();
-    let _ = std::fs::remove_file(&unix_socket_path);
+    let _ = tokio::fs::remove_file(&unix_socket_path).await;
     state.update(|s| {
         s.ipc_socket_path = None;
         s.local_ipc_clients = 0;

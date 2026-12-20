@@ -1,15 +1,24 @@
+use core::time::Duration;
 use std::fs;
 use std::path::{
     Path,
     PathBuf,
 };
+use std::sync::Arc;
 
 use deck_discord_protocol::{
     GameInfo,
     SteamAppId,
 };
 use hashbrown::HashMap;
+use tokio::sync::{
+    mpsc,
+    watch,
+};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
+use crate::config::DeckConfig;
 use crate::steam::SteamLibraryIndex;
 
 /// Default Wine, Proton, and Steam helper binaries ignored by exact lowercase basename.
@@ -71,6 +80,108 @@ pub struct DetectedProcess {
     pub game: GameInfo,
     pub compat_data_path: Option<PathBuf>,
     pub proton_dir: Option<PathBuf>,
+}
+
+/// Lifecycle events emitted by the background `/proc` scanner over a bounded channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GameEvent {
+    Started(DetectedProcess),
+    Heartbeat(DetectedProcess),
+    Stopped,
+}
+
+/// Spawns a background task that refreshes Steam library metadata and runs `/proc`
+/// scans on Tokio's blocking pool, publishing transitions over a bounded channel.
+#[must_use]
+pub fn spawn_game_watcher(
+    mut config_rx: watch::Receiver<Arc<DeckConfig>>,
+    shutdown: CancellationToken,
+) -> (mpsc::Receiver<GameEvent>, JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel::<GameEvent>(8);
+    let handle = tokio::spawn(async move {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let mut steam_index = match home {
+            Some(ref home_dir) => {
+                Arc::new(SteamLibraryIndex::load_from_home_async(home_dir.clone()).await)
+            }
+            None => Arc::new(SteamLibraryIndex::default()),
+        };
+        let mut last_refresh = tokio::time::Instant::now();
+        let mut last_game_key: Option<(u32, String)> = None;
+
+        loop {
+            let cfg = Arc::clone(&config_rx.borrow_and_update());
+            let poll = Duration::from_millis(cfg.poll_interval_ms.clamp(1000, 5000));
+
+            let woke_for_config = tokio::select! {
+                () = shutdown.cancelled() => break,
+                changed = config_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    true
+                },
+                () = tokio::time::sleep(poll) => false,
+            };
+
+            let cfg = if woke_for_config {
+                Arc::clone(&config_rx.borrow_and_update())
+            } else {
+                cfg
+            };
+
+            if last_refresh.elapsed() > Duration::from_secs(60)
+                && let Some(ref home_dir) = home
+            {
+                steam_index =
+                    Arc::new(SteamLibraryIndex::load_from_home_async(home_dir.clone()).await);
+                last_refresh = tokio::time::Instant::now();
+            }
+
+            let scan_index = Arc::clone(&steam_index);
+            let scan_cfg = Arc::clone(&cfg);
+            let detected = tokio::task::spawn_blocking(move || {
+                scan_running_game(&scan_index, &scan_cfg.ignored_exes)
+            })
+            .await
+            .ok()
+            .flatten();
+
+            match detected {
+                Some(proc_info) => {
+                    let is_new = last_game_key.as_ref().is_none_or(|(pid, exe_path)| {
+                        *pid != proc_info.pid || exe_path != &proc_info.game.exe_path
+                    });
+                    if is_new {
+                        last_game_key = Some((proc_info.pid, proc_info.game.exe_path.clone()));
+                        tokio::select! {
+                            () = shutdown.cancelled() => break,
+                            res = tx.send(GameEvent::Started(proc_info)) => {
+                                if res.is_err() {
+                                    break;
+                                }
+                            },
+                        }
+                    } else {
+                        let _ = tx.try_send(GameEvent::Heartbeat(proc_info));
+                    }
+                }
+                None => {
+                    if last_game_key.take().is_some() {
+                        tokio::select! {
+                            () = shutdown.cancelled() => break,
+                            res = tx.send(GameEvent::Stopped) => {
+                                if res.is_err() {
+                                    break;
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+        }
+    });
+    (rx, handle)
 }
 
 /// Scans `/proc` for active native Steam, Proton, or non-Steam game processes.

@@ -1,5 +1,3 @@
-use std::fs;
-use std::io::Write;
 use std::path::{
     Path,
     PathBuf,
@@ -20,6 +18,7 @@ use serde::{
     Deserialize,
     Serialize,
 };
+use tokio::io::AsyncWriteExt;
 
 /// Controls where the PC stub relay places the idle stub executable.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,9 +133,10 @@ impl PcConfig {
     }
 
     /// Loads `config.toml`, creating and persisting a default config if missing.
-    pub fn load_or_create(path: &Path) -> Result<Self> {
-        if path.exists() {
-            let content = fs::read_to_string(path)
+    pub async fn load_or_create(path: &Path) -> Result<Self> {
+        if tokio::fs::try_exists(path).await? {
+            let content = tokio::fs::read_to_string(path)
+                .await
                 .with_context(|| format!("failed to read config at {}", path.display()))?;
             let config: Self = toml::from_str(&content)
                 .with_context(|| format!("failed to parse config at {}", path.display()))?;
@@ -144,37 +144,39 @@ impl PcConfig {
         }
 
         let config = Self::default();
-        config.save(path)?;
+        config.save(path).await?;
         Ok(config)
     }
 
     /// Writes the configuration atomically with owner-only permissions on Unix.
-    pub fn save(&self, path: &Path) -> Result<()> {
+    pub async fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).with_context(|| {
+            tokio::fs::create_dir_all(parent).await.with_context(|| {
                 format!("failed to create config directory {}", parent.display())
             })?;
         }
         let serialized = toml::to_string_pretty(self).context("failed to serialize config")?;
-        write_private_file(path, serialized.as_bytes())
+        write_private_file(path, serialized.as_bytes()).await
     }
 
     /// Returns the hostname announced to Steam Deck clients.
     #[must_use]
-    pub fn effective_hostname(&self) -> String {
+    pub async fn effective_hostname(&self) -> String {
         if let Some(ref custom) = self.hostname_override {
             return custom.clone();
         }
-        std::env::var("HOSTNAME")
+        if let Some(name) = std::env::var("HOSTNAME")
             .or_else(|_| std::env::var("COMPUTERNAME"))
             .ok()
             .filter(|name| !name.trim().is_empty())
-            .or_else(read_etc_hostname)
-            .unwrap_or_else(|| "PC".to_owned())
+        {
+            return name;
+        }
+        read_etc_hostname().await.unwrap_or_else(|| "PC".to_owned())
     }
 }
 
-fn write_private_file(path: &Path, content: &[u8]) -> Result<()> {
+async fn write_private_file(path: &Path, content: &[u8]) -> Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path
         .file_name()
@@ -183,43 +185,47 @@ fn write_private_file(path: &Path, content: &[u8]) -> Result<()> {
     let nonce = auth::generate_nonce_hex();
     let tmp_path = parent.join(format!(".{file_name}.{}.tmp", &nonce[..12]));
 
-    let write_res = (|| -> Result<()> {
-        let mut options = fs::OpenOptions::new();
+    let write_res = async {
+        let mut options = tokio::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
+        options.mode(0o600);
         let mut file = options
             .open(&tmp_path)
+            .await
             .with_context(|| format!("failed to create temporary config {}", tmp_path.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .await
                 .with_context(|| {
                     format!("failed to restrict permissions on {}", tmp_path.display())
                 })?;
         }
         file.write_all(content)
+            .await
             .with_context(|| format!("failed to write temporary config {}", tmp_path.display()))?;
         file.sync_all()
+            .await
             .with_context(|| format!("failed to sync temporary config {}", tmp_path.display()))?;
         drop(file);
-        fs::rename(&tmp_path, path)
+        tokio::fs::rename(&tmp_path, path)
+            .await
             .with_context(|| format!("failed to replace config at {}", path.display()))?;
         Ok(())
-    })();
+    }
+    .await;
 
     if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = tokio::fs::remove_file(&tmp_path).await;
     }
     write_res
 }
 
-fn read_etc_hostname() -> Option<String> {
-    fs::read_to_string("/etc/hostname")
+async fn read_etc_hostname() -> Option<String> {
+    tokio::fs::read_to_string("/etc/hostname")
+        .await
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())

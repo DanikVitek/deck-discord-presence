@@ -1,16 +1,15 @@
-use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{
     Path,
     PathBuf,
 };
-use std::process::{
-    Child,
-    Command,
-    Stdio,
-};
+use std::process::Stdio;
 
 use anyhow::Result;
+use tokio::process::{
+    Child,
+    Command,
+};
 use tracing::{
     info,
     warn,
@@ -31,11 +30,11 @@ pub struct ProtonBridgeManager {
 impl ProtonBridgeManager {
     /// Creates a bridge manager looking for `bin/deck-discord-pipe-bridge.exe`.
     #[must_use]
-    pub fn new(plugin_dir: Option<&Path>, data_dir: &Path, bridge_port: u16) -> Self {
-        let bridge_exe = locate_bridge_exe(plugin_dir);
+    pub async fn new(plugin_dir: Option<&Path>, data_dir: &Path, bridge_port: u16) -> Self {
+        let bridge_exe = locate_bridge_exe(plugin_dir).await;
         let helper_script_path = data_dir.join("proton-bridge.sh");
         if let Some(ref exe) = bridge_exe
-            && let Err(err) = write_helper_script(&helper_script_path, exe, bridge_port)
+            && let Err(err) = write_helper_script(&helper_script_path, exe, bridge_port).await
         {
             warn!(error = %err, "failed to write optional proton-bridge.sh helper script");
         }
@@ -67,45 +66,47 @@ impl ProtonBridgeManager {
     }
 
     /// Updates the helper script port if user changed `ipc_bridge_port`.
-    pub fn update_port(&self, bridge_port: u16) {
+    pub async fn update_port(&self, bridge_port: u16) {
         if let Some(exe) = self.bridge_exe.as_deref() {
-            let _ = write_helper_script(&self.helper_script_path, exe, bridge_port);
+            let _ = write_helper_script(&self.helper_script_path, exe, bridge_port).await;
         }
     }
 
     /// Ensures a pipe-bridge process is spawned inside the active Proton game's prefix.
-    pub fn ensure_for_game(&mut self, detected: &DetectedProcess, bridge_port: u16) {
+    pub async fn ensure_for_game(&mut self, detected: &DetectedProcess, bridge_port: u16) {
         if self.bridge_exe.is_none() {
             return;
         }
         if !detected.game.is_proton {
-            self.stop();
+            self.stop().await;
             return;
         }
         if self.active_pid == Some(detected.pid) {
             if let Some(child) = self.active_child.as_mut()
                 && !matches!(child.try_wait(), Ok(None))
             {
-                let _ = child.wait();
+                let _ = child.wait().await;
                 self.active_child = None;
             }
             return;
         }
 
-        self.stop();
+        self.stop().await;
 
         let Some(bridge_exe) = self.bridge_exe.as_deref() else {
             return;
         };
-        let spawned = try_spawn_in_container(detected, bridge_exe, bridge_port)
-            .or_else(|_| try_spawn_runinprefix(detected, bridge_exe, bridge_port));
+        let spawned = match try_spawn_in_container(detected, bridge_exe, bridge_port).await {
+            Ok(child) => Ok(child),
+            Err(_) => try_spawn_runinprefix(detected, bridge_exe, bridge_port).await,
+        };
 
         match spawned {
             Ok(child) => {
                 info!(
                     game = %detected.game.name,
                     game_pid = detected.pid,
-                    bridge_pid = child.id(),
+                    bridge_pid = child.id().unwrap_or(0),
                     "launched Proton Discord pipe bridge"
                 );
                 self.active_pid = Some(detected.pid);
@@ -123,22 +124,21 @@ impl ProtonBridgeManager {
     }
 
     /// Stops any active pipe-bridge subprocess.
-    pub fn stop(&mut self) {
+    pub async fn stop(&mut self) {
         self.active_pid = None;
         if let Some(mut child) = self.active_child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.kill().await;
         }
     }
 }
 
-impl Drop for ProtonBridgeManager {
-    fn drop(&mut self) {
-        self.stop();
-    }
+async fn is_file_async(path: &Path) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .is_ok_and(|meta| meta.is_file())
 }
 
-fn locate_bridge_exe(plugin_dir: Option<&Path>) -> Option<PathBuf> {
+async fn locate_bridge_exe(plugin_dir: Option<&Path>) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(dir) = plugin_dir {
         candidates.push(dir.join("bin").join("deck-discord-pipe-bridge.exe"));
@@ -149,10 +149,15 @@ fn locate_bridge_exe(plugin_dir: Option<&Path>) -> Option<PathBuf> {
     {
         candidates.push(dir.join("deck-discord-pipe-bridge.exe"));
     }
-    candidates.into_iter().find(|p| p.is_file())
+    for candidate in candidates {
+        if is_file_async(&candidate).await {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
-fn try_spawn_in_container(
+async fn try_spawn_in_container(
     detected: &DetectedProcess,
     bridge_exe: &Path,
     bridge_port: u16,
@@ -173,7 +178,7 @@ fn try_spawn_in_container(
                 .join(".local/share/Steam/steamapps/common")
                 .join(runtime)
                 .join("pressure-vessel/bin/steam-runtime-launch-client");
-            if candidate.is_file() {
+            if is_file_async(&candidate).await {
                 launcher = Some(candidate);
                 break;
             }
@@ -189,11 +194,12 @@ fn try_spawn_in_container(
         .arg(bridge_exe)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     Ok(cmd.spawn()?)
 }
 
-fn try_spawn_runinprefix(
+async fn try_spawn_runinprefix(
     detected: &DetectedProcess,
     bridge_exe: &Path,
     bridge_port: u16,
@@ -207,7 +213,7 @@ fn try_spawn_runinprefix(
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("missing STEAM_COMPAT_TOOL_PATHS"))?;
     let proton_bin = proton_dir.join("proton");
-    if !proton_bin.is_file() {
+    if !is_file_async(&proton_bin).await {
         anyhow::bail!("proton script not found at {}", proton_bin.display());
     }
 
@@ -225,7 +231,8 @@ fn try_spawn_runinprefix(
         .env("DECK_DISCORD_BRIDGE_PORT", bridge_port.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     Ok(cmd.spawn()?)
 }
 
@@ -233,9 +240,13 @@ fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
-fn write_helper_script(script_path: &Path, bridge_exe: &Path, bridge_port: u16) -> Result<()> {
+async fn write_helper_script(
+    script_path: &Path,
+    bridge_exe: &Path,
+    bridge_port: u16,
+) -> Result<()> {
     if let Some(parent) = script_path.parent() {
-        fs::create_dir_all(parent)?;
+        tokio::fs::create_dir_all(parent).await?;
     }
     let quoted_exe = shell_single_quote(&bridge_exe.to_string_lossy());
     let content = format!(
@@ -253,7 +264,7 @@ fn write_helper_script(script_path: &Path, bridge_exe: &Path, bridge_port: u16) 
          fi\n\
          exec \"$@\"\n"
     );
-    fs::write(script_path, content)?;
-    fs::set_permissions(script_path, fs::Permissions::from_mode(0o755))?;
+    tokio::fs::write(script_path, content).await?;
+    tokio::fs::set_permissions(script_path, std::fs::Permissions::from_mode(0o755)).await?;
     Ok(())
 }

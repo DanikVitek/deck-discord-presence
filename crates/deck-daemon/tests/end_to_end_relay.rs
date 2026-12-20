@@ -34,10 +34,7 @@ use deck_discord_protocol::{
     SteamAppId,
 };
 use hashbrown::HashMap;
-use parking_lot::{
-    Mutex,
-    RwLock,
-};
+use parking_lot::RwLock;
 use tokio::io::{
     AsyncReadExt,
     AsyncWriteExt,
@@ -117,7 +114,7 @@ async fn end_to_end_pairing_stub_and_ipc_relay() {
         false,
     );
     let pin = pc_state.open_pairing_window(Duration::from_secs(60));
-    let stub_manager = Arc::new(Mutex::new(StubManager::new(
+    let stub_manager = Arc::new(tokio::sync::Mutex::new(StubManager::new(
         tmp.path().join("stubs"),
         StubMode::Isolated,
         Some(fake_stub),
@@ -370,7 +367,7 @@ async fn end_to_end_rpc_fallback_for_empty_executables() {
     let pc_ctx = Arc::new(ServerContext {
         state: Arc::clone(&pc_state),
         db: Arc::new(RwLock::new(db)),
-        stub_manager: Arc::new(Mutex::new(StubManager::new(
+        stub_manager: Arc::new(tokio::sync::Mutex::new(StubManager::new(
             tmp.path().join("stubs"),
             StubMode::Isolated,
             None,
@@ -541,7 +538,7 @@ async fn spawn_transition_pc(
     let pc_ctx = Arc::new(ServerContext {
         state: Arc::clone(&pc_state),
         db: Arc::new(RwLock::new(db)),
-        stub_manager: Arc::new(Mutex::new(StubManager::new(
+        stub_manager: Arc::new(tokio::sync::Mutex::new(StubManager::new(
             tmp.join("stubs"),
             StubMode::Isolated,
             Some(fake_stub),
