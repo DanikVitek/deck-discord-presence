@@ -96,7 +96,7 @@ Deployment: Installed under `~/homebrew/plugins/deck-discord-presence/` and mana
 
 Name: `deck-discord-deck` (`crates/deck-daemon`)
 
-Description: Watches `/proc` and Steam library metadata (`libraryfolders.vdf`, `appmanifest_*.acf`, `shortcuts.vdf`) to detect active native, Proton, and non-Steam games. It listens on `/run/user/<uid>/discord-ipc-0` and `127.0.0.1:48722`, and launches `deck-discord-pipe-bridge.exe` into active Proton prefixes when auto-bridge is on. It also keeps an authenticated LAN TCP session to `deck-discord-pc` with exponential reconnect backoff.
+Description: Watches `/proc` and Steam library metadata (`libraryfolders.vdf`, `appmanifest_*.acf`, `shortcuts.vdf`) on Tokio's blocking pool to detect active native, Proton, and non-Steam games. It publishes game transitions and heartbeats over a bounded `mpsc` channel. It listens on `/run/user/<uid>/discord-ipc-0` and `127.0.0.1:48722`, and launches `deck-discord-pipe-bridge.exe` with `tokio::process` when auto-bridge is on. A single persistent LAN task reacts to `LanDesiredState` updates and keeps the authenticated TCP session to `deck-discord-pc` with exponential backoff.
 
 Technologies: Rust (edition 2024), `tokio`, `hashbrown`, `parking_lot`, `serde`, `serde_json`, `clap`.
 
@@ -116,7 +116,7 @@ Deployment: Bundled at `bin/deck-discord-pipe-bridge.exe` inside the Decky plugi
 
 Name: `deck-discord-pc` (`crates/pc-daemon`)
 
-Description: Answers UDP LAN discovery probes on port `48720` and serves authenticated TCP sessions on port `48721`. It caches Discord's detectable applications database and matches incoming Deck games by custom mapping, Steam AppID, executable suffix, basename, or title. When an OS executable rule exists, `StubManager` starts `deck-discord-stub` at the expected relative path.
+Description: Answers UDP LAN discovery probes on port `48720` and serves authenticated TCP sessions on port `48721`. It uses `tokio::fs` and `spawn_blocking` to cache and parse Discord's detectable applications database. It matches Deck games by custom mapping, Steam AppID, executable suffix, basename, or title. When an OS executable rule exists, `StubManager` launches `deck-discord-stub` with `tokio::process` at the expected relative path.
 
 When Discord's catalog entry has no executable rules and no SDK IPC channel is open, `RpcPresenceManager` sends `SET_ACTIVITY` over local Discord IPC. It uses the game's official Discord Application ID for that fallback. The daemon also multiplexes raw game SDK IPC channels to local Discord and runs a local CLI control endpoint. It manages OS login auto-start, desktop PIN notifications, and the system tray.
 
@@ -241,7 +241,6 @@ Code Quality Tools: Nightly `rustfmt` (`rustfmt.toml`, edition 2024), `cargo cli
 - Add optional TLS or Noise transport encryption for relayed traffic over untrusted networks.
 - Add convenience CLI controls such as `deck-discord-pc autostart enable --now` or `deck-discord-pc stop`.
 - Support multiple saved PC profiles in the Decky QAM UI.
-- Migrate synchronous filesystem and process calls (`DetectableDb`, config persistence, `StubManager`, and `ProtonBridgeManager`) to `tokio::fs` and `tokio::process`. Move `/proc` and Steam library scans onto buffered channels or streams backed by `spawn_blocking`.
 
 ## 10. Project Identification
 
