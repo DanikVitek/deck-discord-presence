@@ -241,6 +241,7 @@ Code Quality Tools: Nightly `rustfmt` (`rustfmt.toml`, edition 2024), `cargo cli
 - Add optional TLS or Noise transport encryption for relayed traffic over untrusted networks.
 - Add convenience CLI controls such as `deck-discord-pc autostart enable --now` or `deck-discord-pc stop`.
 - Support multiple saved PC profiles in the Decky QAM UI.
+- Migrate synchronous filesystem and process calls (`DetectableDb`, config persistence, `StubManager`, and `ProtonBridgeManager`) to `tokio::fs` and `tokio::process`. Move `/proc` and Steam library scans onto buffered channels or streams backed by `spawn_blocking`.
 
 ## 10. Project Identification
 
@@ -250,7 +251,7 @@ Repository URL: `https://github.com/DanikVitek/deck-discord-presence`
 
 Primary Contact/Team: DanikVitek
 
-Date of Last Update: 2026-12-19
+Date of Last Update: 2026-12-20
 
 ## 11. Glossary / Acronyms
 
