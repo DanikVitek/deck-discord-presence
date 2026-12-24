@@ -135,6 +135,11 @@ impl StubManager {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.as_std_mut().inherit_handles(false);
+        }
 
         let child = match cmd.spawn() {
             Ok(child) => child,
