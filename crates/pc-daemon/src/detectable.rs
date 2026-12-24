@@ -143,10 +143,10 @@ impl DetectableDb {
             for exe in &app.executables {
                 let norm_path = normalize_exe_path(&exe.name);
                 if !norm_path.is_empty() {
-                    let _ = by_exe_suffix.entry(norm_path.clone()).or_insert(idx);
                     if let Some(base) = exe_basename(&norm_path) {
-                        let _ = by_exe_basename.entry(base.to_owned()).or_insert(idx);
+                        let _ = by_exe_basename.entry_ref(base).or_insert(idx);
                     }
+                    let _ = by_exe_suffix.entry(norm_path).or_insert(idx);
                 }
             }
         }
@@ -389,19 +389,22 @@ fn find_custom_mapping<'a>(
     game: &GameInfo,
     custom_mappings: &'a HashMap<String, CustomGameMapping>,
 ) -> Option<&'a CustomGameMapping> {
+    if custom_mappings.is_empty() {
+        return None;
+    }
     if let Some(app_id) = game.app_id {
-        let key = app_id.to_string();
-        if let Some(mapping) = custom_mappings.get(&key) {
+        let mut buf = core::fmt::NumBuffer::new();
+        if let Some(mapping) = custom_mappings.get(app_id.0.format_into(&mut buf)) {
             return Some(mapping);
         }
     }
-    if let Some(mapping) = custom_mappings.get(&game.exe_name) {
+    if let Some(mapping) = custom_mappings.get(game.exe_name.as_str()) {
         return Some(mapping);
     }
-    if let Some(mapping) = custom_mappings.get(&game.exe_name.to_ascii_lowercase()) {
+    if let Some(mapping) = custom_mappings.get(game.exe_name.to_ascii_lowercase().as_str()) {
         return Some(mapping);
     }
-    custom_mappings.get(&game.name)
+    custom_mappings.get(game.name.as_str())
 }
 
 /// Selects the best executable rule for `pc_os`.
