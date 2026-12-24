@@ -246,10 +246,8 @@ pub fn parse_shortcuts_vdf(bytes: &[u8]) -> Vec<NonSteamShortcut> {
 }
 
 fn read_c_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
-    let start = *pos;
-    let rel_end = bytes.get(start..)?.iter().position(|&b| b == 0)?;
-    let slice = &bytes[start..start + rel_end];
-    *pos = start + rel_end + 1;
+    let (slice, _) = bytes.get(*pos..)?.split_once(|&b| b == 0)?;
+    *pos += slice.len() + 1;
     Some(String::from_utf8_lossy(slice).into_owned())
 }
 

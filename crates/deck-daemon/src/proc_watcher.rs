@@ -266,9 +266,11 @@ pub fn parse_proc_cmdline(bytes: &[u8]) -> Vec<String> {
 pub fn parse_proc_environ(bytes: &[u8]) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for entry in bytes.split(|&b| b == 0).filter(|slice| !slice.is_empty()) {
-        let text = String::from_utf8_lossy(entry);
-        if let Some((k, v)) = text.split_once('=') {
-            map.insert(k.to_owned(), v.to_owned());
+        if let Some((k, v)) = entry.split_once(|&b| b == b'=') {
+            map.insert(
+                String::from_utf8_lossy(k).into_owned(),
+                String::from_utf8_lossy(v).into_owned(),
+            );
         }
     }
     map
