@@ -79,3 +79,6 @@ lto = "fat"
 codegen-units = 1
 strip = true
 trim-paths = "object"
+
+[profile.release.package.deck-discord-stub]
+opt-level = "z"
