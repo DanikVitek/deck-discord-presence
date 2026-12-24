@@ -1,3 +1,7 @@
+use core::hash::{
+    Hash,
+    Hasher,
+};
 use std::fs;
 use std::path::{
     Path,
@@ -5,7 +9,47 @@ use std::path::{
 };
 
 use deck_discord_protocol::SteamAppId;
-use hashbrown::HashMap;
+use hashbrown::hash_map::EntryRef;
+use hashbrown::{
+    Equivalent,
+    HashMap,
+};
+
+#[derive(Debug, Clone, Eq)]
+struct AsciiCaseInsensitiveKey(String);
+
+impl PartialEq for AsciiCaseInsensitiveKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(&other.0)
+    }
+}
+
+impl Hash for AsciiCaseInsensitiveKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash_ascii_lowercase(&self.0, state);
+    }
+}
+
+struct AsciiCaseInsensitiveRef<'a>(&'a str);
+
+impl Hash for AsciiCaseInsensitiveRef<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash_ascii_lowercase(self.0, state);
+    }
+}
+
+impl Equivalent<AsciiCaseInsensitiveKey> for AsciiCaseInsensitiveRef<'_> {
+    fn equivalent(&self, key: &AsciiCaseInsensitiveKey) -> bool {
+        self.0.eq_ignore_ascii_case(&key.0)
+    }
+}
+
+fn hash_ascii_lowercase<H: Hasher>(s: &str, state: &mut H) {
+    for b in s.bytes() {
+        state.write_u8(b.to_ascii_lowercase());
+    }
+    state.write_u8(0xff);
+}
 
 /// Metadata extracted from a Steam `appmanifest_<appid>.acf` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,7 +71,7 @@ pub struct NonSteamShortcut {
 #[derive(Debug, Clone, Default)]
 pub struct SteamLibraryIndex {
     manifests: HashMap<SteamAppId, SteamAppManifest>,
-    by_install_dir: HashMap<String, SteamAppId>,
+    by_install_dir: HashMap<AsciiCaseInsensitiveKey, SteamAppId>,
     shortcuts: Vec<NonSteamShortcut>,
 }
 
@@ -100,8 +144,20 @@ impl SteamLibraryIndex {
 
     /// Inserts or replaces an app manifest in the index.
     pub fn insert_manifest(&mut self, manifest: SteamAppManifest) {
-        self.by_install_dir
-            .insert(manifest.install_dir.to_ascii_lowercase(), manifest.app_id);
+        match self
+            .by_install_dir
+            .entry_ref(&AsciiCaseInsensitiveRef(&manifest.install_dir))
+        {
+            EntryRef::Occupied(mut slot) => {
+                slot.insert(manifest.app_id);
+            }
+            EntryRef::Vacant(slot) => {
+                slot.insert_with_key(
+                    AsciiCaseInsensitiveKey(manifest.install_dir.clone()),
+                    manifest.app_id,
+                );
+            }
+        }
         self.manifests.insert(manifest.app_id, manifest);
     }
 
@@ -114,7 +170,9 @@ impl SteamLibraryIndex {
     /// Looks up a manifest by `steamapps/common/<installdir>` folder name.
     #[must_use]
     pub fn by_install_dir(&self, install_dir: &str) -> Option<&SteamAppManifest> {
-        let id = self.by_install_dir.get(&install_dir.to_ascii_lowercase())?;
+        let id = self
+            .by_install_dir
+            .get(&AsciiCaseInsensitiveRef(install_dir))?;
         self.manifests.get(id)
     }
 
@@ -225,11 +283,11 @@ pub fn parse_shortcuts_vdf(bytes: &[u8]) -> Vec<NonSteamShortcut> {
             0x08 => {
                 // End of object map
                 if depth == 2
-                    && let Some(map) = current_map.take()
-                    && let Some(app_name) = map.get("appname").cloned()
+                    && let Some(mut map) = current_map.take()
+                    && let Some(app_name) = map.remove("appname")
                 {
-                    let exe = map.get("exe").cloned().unwrap_or_default();
-                    let start_dir = map.get("startdir").cloned().unwrap_or_default();
+                    let exe = map.remove("exe").unwrap_or_default();
+                    let start_dir = map.remove("startdir").unwrap_or_default();
                     shortcuts.push(NonSteamShortcut {
                         app_name,
                         exe,
@@ -365,5 +423,33 @@ mod tests {
         assert_eq!(shortcuts.len(), 1);
         assert_eq!(shortcuts[0].app_name, "Cool Indie");
         assert!(shortcuts[0].exe.contains("cool.exe"));
+    }
+
+    #[test]
+    fn looks_up_and_updates_install_dir_case_insensitively() {
+        let mut index = SteamLibraryIndex::default();
+        index.insert_manifest(SteamAppManifest {
+            app_id: SteamAppId(620),
+            name: "Portal 2".to_owned(),
+            install_dir: "Portal 2".to_owned(),
+        });
+        assert_eq!(
+            index.by_install_dir("portal 2").map(|m| m.app_id),
+            Some(SteamAppId(620))
+        );
+        assert_eq!(
+            index.by_install_dir("PORTAL 2").map(|m| m.app_id),
+            Some(SteamAppId(620))
+        );
+
+        index.insert_manifest(SteamAppManifest {
+            app_id: SteamAppId(621),
+            name: "Portal 2 Updated".to_owned(),
+            install_dir: "PORTAL 2".to_owned(),
+        });
+        assert_eq!(
+            index.by_install_dir("Portal 2").map(|m| m.app_id),
+            Some(SteamAppId(621))
+        );
     }
 }

@@ -128,8 +128,9 @@ pub async fn discover_pcs(discovery_port: u16, timeout: Duration) -> Result<Vec<
             pairing_open,
             ..
         }) = DiscoverPacket::decode(&buf[..len])
-            && seen_ids.insert(pc_id.clone())
+            && !seen_ids.contains(pc_id.as_str())
         {
+            seen_ids.insert(pc_id.clone());
             found.push(DiscoveredPc {
                 pc_id,
                 hostname,
