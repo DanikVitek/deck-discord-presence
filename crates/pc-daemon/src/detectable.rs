@@ -469,7 +469,7 @@ fn candidate_suffixes(normalized_path: &str) -> Vec<&str> {
 fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+        .map_or_default(|d| d.as_secs())
 }
 
 async fn is_cache_fresh(meta_path: &Path, ttl_hours: u64) -> bool {

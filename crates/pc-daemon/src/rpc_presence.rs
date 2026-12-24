@@ -372,7 +372,7 @@ fn format_close_payload(payload: &[u8]) -> String {
 fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+        .map_or_default(|d| d.as_secs())
 }
 
 #[cfg(all(test, unix))]
