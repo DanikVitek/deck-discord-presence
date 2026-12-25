@@ -31,12 +31,25 @@ pub struct NonSteamShortcut {
     pub start_dir: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IndexedShortcut {
+    shortcut: NonSteamShortcut,
+    norm_exe: String,
+}
+
+impl IndexedShortcut {
+    fn new(shortcut: NonSteamShortcut) -> Self {
+        let norm_exe = normalize_shortcut_path(shortcut.exe.trim_matches('"'));
+        Self { shortcut, norm_exe }
+    }
+}
+
 /// Index of Steam libraries, installed app manifests, and non-Steam shortcuts.
 #[derive(Debug, Clone, Default)]
 pub struct SteamLibraryIndex {
     manifests: HashMap<SteamAppId, SteamAppManifest>,
     by_install_dir: HashMap<AsciiCaseInsensitiveKey, SteamAppId>,
-    shortcuts: Vec<NonSteamShortcut>,
+    shortcuts: Vec<IndexedShortcut>,
 }
 
 impl SteamLibraryIndex {
@@ -48,13 +61,15 @@ impl SteamLibraryIndex {
             home.join(".steam/steam"),
             home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
         ];
-        let mut seen_roots = HashSet::new();
-        let steam_roots: Vec<PathBuf> = raw_roots
-            .into_iter()
-            .filter(|p| p.is_dir())
-            .map(|p| fs::canonicalize(&p).unwrap_or(p))
-            .filter(|p| seen_roots.insert(p.clone()))
-            .collect();
+        let mut steam_roots = Vec::with_capacity(raw_roots.len());
+        for root in raw_roots {
+            if root.is_dir() {
+                let canon = fs::canonicalize(&root).unwrap_or(root);
+                if !steam_roots.contains(&canon) {
+                    steam_roots.push(canon);
+                }
+            }
+        }
 
         let mut index = Self::default();
         let mut seen_libraries = HashSet::new();
@@ -63,8 +78,6 @@ impl SteamLibraryIndex {
             let main_steamapps = root.join("steamapps");
             if main_steamapps.is_dir() {
                 let canon = fs::canonicalize(&main_steamapps).unwrap_or(main_steamapps);
-                seen_libraries.insert(canon.clone());
-
                 let vdf_path = canon.join("libraryfolders.vdf");
                 if let Ok(content) = fs::read_to_string(&vdf_path) {
                     for lib_path in parse_library_folders_vdf(&content) {
@@ -75,6 +88,7 @@ impl SteamLibraryIndex {
                         }
                     }
                 }
+                seen_libraries.insert(canon);
             }
 
             let userdata = root.join("userdata");
@@ -82,7 +96,11 @@ impl SteamLibraryIndex {
                 for entry in entries.flatten() {
                     let shortcuts_path = entry.path().join("config/shortcuts.vdf");
                     if let Ok(bytes) = fs::read(&shortcuts_path) {
-                        index.shortcuts.extend(parse_shortcuts_vdf(&bytes));
+                        index.shortcuts.extend(
+                            parse_shortcuts_vdf(&bytes)
+                                .into_iter()
+                                .map(IndexedShortcut::new),
+                        );
                     }
                 }
             }
@@ -151,34 +169,48 @@ impl SteamLibraryIndex {
     /// Matches a running executable path against non-Steam shortcuts from `shortcuts.vdf`.
     #[must_use]
     pub fn match_non_steam_shortcut(&self, exe_path: &str) -> Option<&NonSteamShortcut> {
-        let norm_candidate = exe_path.replace('\\', "/").to_ascii_lowercase();
+        if self.shortcuts.is_empty() {
+            return None;
+        }
+        let norm_candidate = normalize_shortcut_path(exe_path);
         let candidate_base = norm_candidate.rsplit('/').next().unwrap_or("");
-        self.shortcuts.iter().find(|s| {
-            let norm_exe = s
-                .exe
-                .trim_matches('"')
-                .replace('\\', "/")
-                .to_ascii_lowercase();
-            if norm_exe.is_empty() {
-                return false;
-            }
-            norm_candidate == norm_exe
-                || norm_candidate.ends_with(&norm_exe)
-                || (!candidate_base.is_empty()
-                    && norm_exe.rsplit('/').next() == Some(candidate_base))
-        })
+        self.shortcuts
+            .iter()
+            .find(|entry| {
+                let norm_exe = entry.norm_exe.as_str();
+                if norm_exe.is_empty() {
+                    return false;
+                }
+                norm_candidate == norm_exe
+                    || norm_candidate.ends_with(norm_exe)
+                    || (!candidate_base.is_empty()
+                        && norm_exe.rsplit('/').next() == Some(candidate_base))
+            })
+            .map(|entry| &entry.shortcut)
     }
+}
+
+fn normalize_shortcut_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        out.push(if ch == '\\' {
+            '/'
+        } else {
+            ch.to_ascii_lowercase()
+        });
+    }
+    out
 }
 
 /// Extracts library root paths from Steam's `libraryfolders.vdf` text file.
 #[must_use]
 pub fn parse_library_folders_vdf(content: &str) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    for (_depth, key, value) in parse_vdf_kv_pairs(content) {
+    visit_vdf_kv_pairs(content, |_depth, key, value| {
         if key.eq_ignore_ascii_case("path") && !value.trim().is_empty() {
             paths.push(PathBuf::from(value));
         }
-    }
+    });
     paths
 }
 
@@ -189,18 +221,18 @@ pub fn parse_app_manifest_acf(content: &str) -> Option<SteamAppManifest> {
     let mut name: Option<String> = None;
     let mut install_dir: Option<String> = None;
 
-    for (depth, key, value) in parse_vdf_kv_pairs(content) {
+    visit_vdf_kv_pairs(content, |depth, key, value| {
         if depth != 1 {
-            continue;
+            return;
         }
         if key.eq_ignore_ascii_case("appid") {
             app_id = value.trim().parse::<u32>().ok().map(SteamAppId);
         } else if key.eq_ignore_ascii_case("name") {
-            name = Some(value);
+            name = Some(value.to_owned());
         } else if key.eq_ignore_ascii_case("installdir") {
-            install_dir = Some(value);
+            install_dir = Some(value.to_owned());
         }
-    }
+    });
 
     Some(SteamAppManifest {
         app_id: app_id?,
@@ -214,7 +246,10 @@ pub fn parse_app_manifest_acf(content: &str) -> Option<SteamAppManifest> {
 pub fn parse_shortcuts_vdf(bytes: &[u8]) -> Vec<NonSteamShortcut> {
     let mut pos = 0;
     let mut shortcuts = Vec::new();
-    let mut current_map: Option<HashMap<String, String>> = None;
+    let mut in_shortcut = false;
+    let mut app_name: Option<String> = None;
+    let mut exe: Option<String> = None;
+    let mut start_dir: Option<String> = None;
     let mut depth = 0_usize;
 
     while pos < bytes.len() {
@@ -223,55 +258,60 @@ pub fn parse_shortcuts_vdf(bytes: &[u8]) -> Vec<NonSteamShortcut> {
         match tag {
             0x00 => {
                 // Start of nested object map
-                let Some(_name) = read_c_string(bytes, &mut pos) else {
+                if !skip_c_string(bytes, &mut pos) {
                     break;
-                };
+                }
                 depth += 1;
                 if depth == 2 {
-                    current_map = Some(HashMap::new());
+                    in_shortcut = true;
+                    app_name = None;
+                    exe = None;
+                    start_dir = None;
                 }
             }
             0x01 => {
                 // String value
-                let Some(key) = read_c_string(bytes, &mut pos) else {
+                let Some(key) = read_c_string_slice(bytes, &mut pos) else {
                     break;
                 };
-                let Some(val) = read_c_string(bytes, &mut pos) else {
+                let Some(val) = read_c_string_slice(bytes, &mut pos) else {
                     break;
                 };
-                if depth == 2
-                    && let Some(ref mut map) = current_map
-                {
-                    map.insert(key.to_ascii_lowercase(), val);
+                if depth == 2 && in_shortcut {
+                    if key.eq_ignore_ascii_case(b"appname") {
+                        app_name = Some(String::from_utf8_lossy(val).into_owned());
+                    } else if key.eq_ignore_ascii_case(b"exe") {
+                        exe = Some(String::from_utf8_lossy(val).into_owned());
+                    } else if key.eq_ignore_ascii_case(b"startdir") {
+                        start_dir = Some(String::from_utf8_lossy(val).into_owned());
+                    }
                 }
             }
             0x02 | 0x03 | 0x04 | 0x06 => {
                 // 32-bit integer, float, pointer, or color value
-                if read_c_string(bytes, &mut pos).is_none() || pos + 4 > bytes.len() {
+                if !skip_c_string(bytes, &mut pos) || pos + 4 > bytes.len() {
                     break;
                 }
                 pos += 4;
             }
             0x07 | 0x0a => {
                 // 64-bit integer value
-                if read_c_string(bytes, &mut pos).is_none() || pos + 8 > bytes.len() {
+                if !skip_c_string(bytes, &mut pos) || pos + 8 > bytes.len() {
                     break;
                 }
                 pos += 8;
             }
             0x08 => {
                 // End of object map
-                if depth == 2
-                    && let Some(mut map) = current_map.take()
-                    && let Some(app_name) = map.remove("appname")
-                {
-                    let exe = map.remove("exe").unwrap_or_default();
-                    let start_dir = map.remove("startdir").unwrap_or_default();
-                    shortcuts.push(NonSteamShortcut {
-                        app_name,
-                        exe,
-                        start_dir,
-                    });
+                if depth == 2 && in_shortcut {
+                    in_shortcut = false;
+                    if let Some(app_name) = app_name.take() {
+                        shortcuts.push(NonSteamShortcut {
+                            app_name,
+                            exe: exe.take().unwrap_or_default(),
+                            start_dir: start_dir.take().unwrap_or_default(),
+                        });
+                    }
                 }
                 depth = depth.saturating_sub(1);
             }
@@ -282,17 +322,22 @@ pub fn parse_shortcuts_vdf(bytes: &[u8]) -> Vec<NonSteamShortcut> {
     shortcuts
 }
 
-fn read_c_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
+fn read_c_string_slice<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
     let (slice, _) = bytes.get(*pos..)?.split_once(|&b| b == 0)?;
     *pos += slice.len() + 1;
-    Some(String::from_utf8_lossy(slice).into_owned())
+    Some(slice)
 }
 
-fn parse_vdf_kv_pairs(content: &str) -> Vec<(usize, String, String)> {
-    let mut pairs = Vec::new();
+fn skip_c_string(bytes: &[u8], pos: &mut usize) -> bool {
+    read_c_string_slice(bytes, pos).is_some()
+}
+
+fn visit_vdf_kv_pairs(content: &str, mut f: impl FnMut(usize, &str, &str)) {
     let mut chars = content.chars().peekable();
     let mut depth = 0_usize;
-    let mut pending_key: Option<String> = None;
+    let mut has_key = false;
+    let mut key_buf = String::new();
+    let mut val_buf = String::new();
 
     while let Some(ch) = chars.next() {
         match ch {
@@ -304,36 +349,37 @@ fn parse_vdf_kv_pairs(content: &str) -> Vec<(usize, String, String)> {
                 }
             }
             '{' => {
-                pending_key = None;
+                has_key = false;
                 depth += 1;
             }
             '}' => {
-                pending_key = None;
+                has_key = false;
                 depth = depth.saturating_sub(1);
             }
             '"' => {
-                let mut token = String::new();
+                let target = if has_key { &mut val_buf } else { &mut key_buf };
+                target.clear();
                 while let Some(c) = chars.next() {
                     if c == '\\' {
                         if let Some(escaped) = chars.next() {
-                            token.push(escaped);
+                            target.push(escaped);
                         }
                     } else if c == '"' {
                         break;
                     } else {
-                        token.push(c);
+                        target.push(c);
                     }
                 }
-                if let Some(key) = pending_key.take() {
-                    pairs.push((depth, key, token));
+                if has_key {
+                    f(depth, &key_buf, &val_buf);
+                    has_key = false;
                 } else {
-                    pending_key = Some(token);
+                    has_key = true;
                 }
             }
             _ => {}
         }
     }
-    pairs
 }
 
 #[cfg(test)]

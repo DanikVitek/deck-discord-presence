@@ -1,6 +1,10 @@
 use core::cmp::Reverse;
 use core::time::Duration;
-use std::fs;
+use std::fs::{
+    self,
+    File,
+};
+use std::io::Read;
 use std::path::{
     Path,
     PathBuf,
@@ -176,7 +180,7 @@ pub fn spawn_game_watcher(
             None => Arc::new(SteamLibraryIndex::default()),
         };
         let mut last_refresh = tokio::time::Instant::now();
-        let mut last_game_key: Option<(u32, String)> = None;
+        let mut last_game_key: Option<(u32, Arc<str>)> = None;
 
         loop {
             let cfg = Arc::clone(&config_rx.borrow_and_update());
@@ -209,7 +213,9 @@ pub fn spawn_game_watcher(
 
             let scan_index = Arc::clone(&steam_index);
             let scan_cfg = Arc::clone(&cfg);
-            let current_hint = last_game_key.clone();
+            let current_hint = last_game_key
+                .as_ref()
+                .map(|(pid, exe_path)| (*pid, Arc::clone(exe_path)));
             let detected = tokio::task::spawn_blocking(move || {
                 scan_running_game_with_hint(
                     &scan_index,
@@ -231,17 +237,20 @@ pub fn spawn_game_watcher(
 
 async fn emit_detected_event(
     detected: Option<DetectedProcess>,
-    last_game_key: &mut Option<(u32, String)>,
+    last_game_key: &mut Option<(u32, Arc<str>)>,
     tx: &mpsc::Sender<GameEvent>,
     shutdown: &CancellationToken,
 ) -> bool {
     match detected {
         Some(proc_info) => {
             let is_new = last_game_key.as_ref().is_none_or(|(pid, exe_path)| {
-                *pid != proc_info.pid || exe_path != &proc_info.game.exe_path
+                *pid != proc_info.pid || exe_path.as_ref() != proc_info.game.exe_path.as_str()
             });
             if is_new {
-                *last_game_key = Some((proc_info.pid, proc_info.game.exe_path.clone()));
+                *last_game_key = Some((
+                    proc_info.pid,
+                    Arc::<str>::from(proc_info.game.exe_path.as_str()),
+                ));
                 tokio::select! {
                     () = shutdown.cancelled() => false,
                     res = tx.send(GameEvent::Started(proc_info)) => res.is_ok(),
@@ -276,10 +285,13 @@ pub fn scan_running_game(
 fn scan_running_game_with_hint(
     steam_index: &SteamLibraryIndex,
     extra_ignored: &[String],
-    current_hint: Option<&(u32, String)>,
+    current_hint: Option<&(u32, Arc<str>)>,
 ) -> Option<DetectedProcess> {
     let entries = fs::read_dir("/proc").ok()?;
     let mut best: Option<DetectedProcess> = None;
+    let mut cmdline_buf = Vec::with_capacity(512);
+    let mut environ_buf = Vec::with_capacity(2048);
+    let mut cmdline_args = Vec::with_capacity(16);
 
     for entry in entries.flatten() {
         let file_name = entry.file_name();
@@ -291,21 +303,53 @@ fn scan_running_game_with_hint(
         };
 
         let proc_dir = entry.path();
-        let Ok(cmdline_bytes) = fs::read(proc_dir.join("cmdline")) else {
+        if !read_file_into(&proc_dir.join("cmdline"), &mut cmdline_buf) {
             continue;
+        }
+        let arg_count = fill_proc_cmdline(&cmdline_buf, &mut cmdline_args);
+        if arg_count == 0 {
+            continue;
+        }
+        let cmdline = &cmdline_args[..arg_count];
+
+        let has_win_exe = find_windows_exe_arg(cmdline, extra_ignored).is_some();
+        let exe_link = if has_win_exe {
+            None
+        } else {
+            fs::read_link(proc_dir.join("exe")).ok()
         };
-        let cmdline = parse_proc_cmdline(&cmdline_bytes);
-        if cmdline.is_empty() {
+        let maybe_native_candidate = if has_win_exe {
+            false
+        } else {
+            let link_lossy = exe_link.as_deref().map(Path::to_string_lossy);
+            let candidate = link_lossy
+                .as_deref()
+                .or_else(|| cmdline.first().map(String::as_str));
+            candidate.is_some_and(|exe| {
+                let exe_name = extract_basename(exe);
+                !is_ignored_exe(exe_name, extra_ignored)
+                    && (is_in_steamapps_common(exe)
+                        || steam_index.match_non_steam_shortcut(exe).is_some())
+            })
+        };
+        if !has_win_exe && !maybe_native_candidate {
             continue;
         }
 
-        let environ_bytes = fs::read(proc_dir.join("environ")).unwrap_or_default();
-        let env = ProcessEnv::from_bytes(&environ_bytes);
-        let exe_link = fs::read_link(proc_dir.join("exe")).ok();
+        let env = if read_file_into(&proc_dir.join("environ"), &mut environ_buf) {
+            ProcessEnv::from_bytes(&environ_buf)
+        } else {
+            ProcessEnv::default()
+        };
+        let exe_link = if has_win_exe {
+            fs::read_link(proc_dir.join("exe")).ok()
+        } else {
+            exe_link
+        };
 
         if let Some(detected) = classify_process(
             pid,
-            &cmdline,
+            cmdline,
             exe_link.as_deref(),
             &env,
             steam_index,
@@ -326,12 +370,20 @@ fn scan_running_game_with_hint(
     best
 }
 
+fn read_file_into(path: &Path, buf: &mut Vec<u8>) -> bool {
+    buf.clear();
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    file.read_to_end(buf).is_ok()
+}
+
 fn candidate_rank(
     proc_info: &DetectedProcess,
-    current_hint: Option<&(u32, String)>,
+    current_hint: Option<&(u32, Arc<str>)>,
 ) -> (u8, bool, Reverse<u32>) {
     let is_current = current_hint.is_some_and(|(pid, exe_path)| {
-        *pid == proc_info.pid && exe_path == &proc_info.game.exe_path
+        *pid == proc_info.pid && exe_path.as_ref() == proc_info.game.exe_path.as_str()
     });
     (
         process_priority(proc_info),
@@ -354,10 +406,10 @@ fn process_priority(proc_info: &DetectedProcess) -> u8 {
     if is_in_steamapps_common(&proc_info.game.exe_path) {
         score += 2;
     }
-    let lower_base = proc_info.game.exe_name.to_ascii_lowercase();
+    let base_bytes = proc_info.game.exe_name.as_bytes();
     if DEMOTED_EXE_SUBSTRINGS
         .iter()
-        .any(|needle| lower_base.contains(needle))
+        .any(|needle| find_ascii_ci(base_bytes, needle.as_bytes()).is_some())
     {
         score = score.saturating_sub(5);
     }
@@ -372,6 +424,21 @@ pub fn parse_proc_cmdline(bytes: &[u8]) -> Vec<String> {
         .filter(|slice| !slice.is_empty())
         .map(|slice| String::from_utf8_lossy(slice).into_owned())
         .collect()
+}
+
+fn fill_proc_cmdline(bytes: &[u8], out: &mut Vec<String>) -> usize {
+    let mut count = 0_usize;
+    for slice in bytes.split(|&b| b == 0).filter(|slice| !slice.is_empty()) {
+        let lossy = String::from_utf8_lossy(slice);
+        if let Some(slot) = out.get_mut(count) {
+            slot.clear();
+            slot.push_str(&lossy);
+        } else {
+            out.push(lossy.into_owned());
+        }
+        count += 1;
+    }
+    count
 }
 
 /// Classifies a single Linux process into a [`DetectedProcess`] if it looks like a game.
@@ -394,15 +461,15 @@ pub fn classify_process(
             || env.is_non_steam_env
             || is_in_steamapps_common(exe_arg)
         {
-            let manifest = app_id.and_then(|id| steam_index.by_app_id(id)).or_else(|| {
-                extract_install_dir_from_path(exe_arg)
-                    .and_then(|dir| steam_index.by_install_dir(&dir))
-            });
+            let install_dir = extract_install_dir_from_path(exe_arg);
+            let manifest = app_id
+                .and_then(|id| steam_index.by_app_id(id))
+                .or_else(|| install_dir.and_then(|dir| steam_index.by_install_dir(dir)));
             let shortcut = steam_index.match_non_steam_shortcut(exe_arg);
             let name = manifest
                 .map(|m| m.name.clone())
                 .or_else(|| shortcut.map(|s| s.app_name.clone()))
-                .unwrap_or_else(|| fallback_title(&exe_name));
+                .unwrap_or_else(|| fallback_title(exe_name));
 
             return Some(DetectedProcess {
                 pid,
@@ -411,9 +478,9 @@ pub fn classify_process(
                     name,
                     install_dir: manifest
                         .map(|m| m.install_dir.clone())
-                        .or_else(|| extract_install_dir_from_path(exe_arg)),
-                    exe_path: exe_arg.clone(),
-                    exe_name,
+                        .or_else(|| install_dir.map(str::to_owned)),
+                    exe_path: exe_arg.to_owned(),
+                    exe_name: exe_name.to_owned(),
                     is_proton: true,
                     is_non_steam: env.is_non_steam_env || (manifest.is_none() && app_id.is_none()),
                     launch_args: cmdline.get(exe_idx + 1..).unwrap_or(&[]).to_vec(),
@@ -429,7 +496,7 @@ pub fn classify_process(
         .map(|p| p.to_string_lossy().into_owned())
         .or_else(|| cmdline.first().cloned())?;
     let exe_name = extract_basename(&exe_path_str);
-    if is_ignored_exe(&exe_name, extra_ignored) {
+    if is_ignored_exe(exe_name, extra_ignored) {
         return None;
     }
 
@@ -441,25 +508,28 @@ pub fn classify_process(
     }
 
     let install_dir = extract_install_dir_from_path(&exe_path_str);
-    let manifest = app_id.and_then(|id| steam_index.by_app_id(id)).or_else(|| {
-        install_dir
-            .as_deref()
-            .and_then(|d| steam_index.by_install_dir(d))
-    });
+    let manifest = app_id
+        .and_then(|id| steam_index.by_app_id(id))
+        .or_else(|| install_dir.and_then(|d| steam_index.by_install_dir(d)));
 
     let name = manifest
         .map(|m| m.name.clone())
         .or_else(|| shortcut.map(|s| s.app_name.clone()))
-        .unwrap_or_else(|| fallback_title(&exe_name));
+        .unwrap_or_else(|| fallback_title(exe_name));
+
+    let install_dir_owned = manifest
+        .map(|m| m.install_dir.clone())
+        .or_else(|| install_dir.map(str::to_owned));
+    let exe_name_owned = exe_name.to_owned();
 
     Some(DetectedProcess {
         pid,
         game: GameInfo {
             app_id: app_id.or_else(|| manifest.map(|m| m.app_id)),
             name,
-            install_dir: manifest.map(|m| m.install_dir.clone()).or(install_dir),
+            install_dir: install_dir_owned,
             exe_path: exe_path_str,
-            exe_name,
+            exe_name: exe_name_owned,
             is_proton: false,
             is_non_steam: env.is_non_steam_env || (manifest.is_none() && shortcut.is_some()),
             launch_args: cmdline.get(1..).unwrap_or(&[]).to_vec(),
@@ -477,17 +547,50 @@ fn parse_app_id_bytes(val: &[u8]) -> Option<SteamAppId> {
         .map(SteamAppId)
 }
 
-fn is_in_steamapps_common(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.contains("steamapps/common/") || lower.contains("steamapps\\common\\")
+fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack.windows(needle.len()).position(|window| {
+        window
+            .iter()
+            .zip(needle)
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+    })
 }
 
-fn find_windows_exe_arg<'a>(
-    cmdline: &'a [String],
+fn find_steamapps_common(path: &str, require_leading_sep: bool) -> Option<usize> {
+    let needle: &[u8] = if require_leading_sep {
+        b"/steamapps/common/"
+    } else {
+        b"steamapps/common/"
+    };
+    path.as_bytes()
+        .windows(needle.len())
+        .position(|window| {
+            window.iter().zip(needle).all(|(&a, &b)| {
+                let norm = if a == b'\\' {
+                    b'/'
+                } else {
+                    a.to_ascii_lowercase()
+                };
+                norm == b
+            })
+        })
+        .map(|idx| idx + needle.len())
+}
+
+fn is_in_steamapps_common(path: &str) -> bool {
+    find_steamapps_common(path, false).is_some()
+}
+
+fn find_windows_exe_arg<'a, S: AsRef<str>>(
+    cmdline: &'a [S],
     extra_ignored: &[String],
-) -> Option<(usize, &'a String)> {
-    let mut fallback: Option<(usize, &'a String)> = None;
-    for (idx, arg) in cmdline.iter().enumerate() {
+) -> Option<(usize, &'a str)> {
+    let mut fallback: Option<(usize, &'a str)> = None;
+    for (idx, raw_arg) in cmdline.iter().enumerate() {
+        let arg = raw_arg.as_ref();
         let is_exe = Path::new(arg)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
@@ -495,7 +598,7 @@ fn find_windows_exe_arg<'a>(
             continue;
         }
         let base = extract_basename(arg);
-        if is_ignored_exe(&base, extra_ignored) {
+        if is_ignored_exe(base, extra_ignored) {
             continue;
         }
         if is_in_steamapps_common(arg) {
@@ -507,45 +610,39 @@ fn find_windows_exe_arg<'a>(
 }
 
 fn is_ignored_exe(exe_name: &str, extra_ignored: &[String]) -> bool {
-    let lower = exe_name.to_ascii_lowercase();
-    if lower.is_empty() {
+    if exe_name.is_empty() {
         return true;
     }
-    if IGNORED_EXES.contains(&lower.as_str()) {
-        return true;
-    }
-    if IGNORED_EXE_PREFIXES
+    if IGNORED_EXES
         .iter()
-        .any(|prefix| lower.starts_with(prefix))
+        .any(|&ignored| exe_name.eq_ignore_ascii_case(ignored))
     {
+        return true;
+    }
+    if IGNORED_EXE_PREFIXES.iter().any(|&prefix| {
+        exe_name
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    }) {
         return true;
     }
     extra_ignored
         .iter()
-        .any(|ignored| lower.eq_ignore_ascii_case(ignored))
+        .any(|ignored| exe_name.eq_ignore_ascii_case(ignored))
 }
 
-fn extract_basename(path: &str) -> String {
-    path.replace('\\', "/")
-        .rsplit('/')
+fn extract_basename(path: &str) -> &str {
+    path.rsplit(['/', '\\'])
         .next()
         .unwrap_or(path)
         .trim_matches('"')
-        .to_owned()
 }
 
-fn extract_install_dir_from_path(path: &str) -> Option<String> {
-    let norm = path.replace('\\', "/");
-    let lower = norm.to_ascii_lowercase();
-    let marker = "/steamapps/common/";
-    let idx = lower.find(marker)?;
-    let rest = &norm[idx + marker.len()..];
-    let dir = rest.split('/').next()?;
-    if dir.is_empty() {
-        None
-    } else {
-        Some(dir.to_owned())
-    }
+fn extract_install_dir_from_path(path: &str) -> Option<&str> {
+    let start = find_steamapps_common(path, true)?;
+    let rest = path.get(start..)?;
+    let dir = rest.split(['/', '\\']).next()?;
+    (!dir.is_empty()).then_some(dir)
 }
 
 fn fallback_title(exe_name: &str) -> String {
@@ -630,7 +727,7 @@ mod tests {
             pid: 300,
             ..game.clone()
         };
-        let hint = (300, game_b.game.exe_path.clone());
+        let hint = (300, Arc::<str>::from(game_b.game.exe_path.as_str()));
         assert!(candidate_rank(&game_b, Some(&hint)) > candidate_rank(&game, Some(&hint)));
         // Without a hint, lower PID wins deterministically.
         assert!(candidate_rank(&game, None) > candidate_rank(&game_b, None));
@@ -701,5 +798,35 @@ mod tests {
         assert!(!detected.game.is_proton);
         assert_eq!(detected.game.exe_name, "portal2_linux");
         assert_eq!(detected.game.install_dir.as_deref(), Some("Portal 2"));
+    }
+
+    #[test]
+    fn zero_alloc_path_helpers_handle_mixed_separators_and_case() {
+        assert_eq!(
+            extract_basename(r#""Z:\steamapps/Common\MyGame.EXE""#),
+            "MyGame.EXE"
+        );
+        assert!(is_in_steamapps_common(
+            r"Z:\home\deck/.local\share/SteamApps\COMMON/Game/game.exe"
+        ));
+        assert!(!is_in_steamapps_common("/usr/bin/game"));
+        assert_eq!(
+            extract_install_dir_from_path(
+                r"Z:\home\deck\.local/share\SteamApps\Common\Elden Ring/Game\eldenring.exe"
+            ),
+            Some("Elden Ring")
+        );
+        assert_eq!(extract_install_dir_from_path("/tmp/other/game.exe"), None);
+
+        let steam_index = SteamLibraryIndex::default();
+        let env = ProcessEnv::from_bytes(b"SteamAppId=1091500\0");
+        let launcher_cmd =
+            vec!["Z:\\steamapps\\common\\Cyberpunk 2077\\REDPreLauncher.EXE".to_owned()];
+        let game_cmd =
+            vec!["Z:\\steamapps\\common\\Cyberpunk 2077\\bin\\x64\\Cyberpunk2077.exe".to_owned()];
+        let launcher =
+            classify_process(100, &launcher_cmd, None, &env, &steam_index, &[]).expect("launcher");
+        let game = classify_process(200, &game_cmd, None, &env, &steam_index, &[]).expect("game");
+        assert!(process_priority(&game) > process_priority(&launcher));
     }
 }
