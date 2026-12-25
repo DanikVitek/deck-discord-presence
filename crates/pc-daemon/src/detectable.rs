@@ -9,6 +9,7 @@ use anyhow::{
     Context,
     Result,
 };
+use deck_discord_protocol::fs::write_atomic_file;
 use deck_discord_protocol::{
     DiscordAppId,
     GameInfo,
@@ -16,7 +17,7 @@ use deck_discord_protocol::{
     SteamAppId,
 };
 use hashbrown::HashMap;
-use hashbrown::hash_map::Entry;
+use hashbrown::hash_map::EntryRef;
 use serde::{
     Deserialize,
     Serialize,
@@ -99,6 +100,12 @@ pub enum MatchSource {
     TitleOrAlias,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum BasenameEntry {
+    Unique(usize),
+    Ambiguous,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct CacheMeta {
     fetched_at_unix_secs: u64,
@@ -108,10 +115,10 @@ struct CacheMeta {
 #[derive(Debug, Clone, Default)]
 pub struct DetectableDb {
     apps: Vec<DetectableApp>,
-    by_steam_app_id: HashMap<SteamAppId, usize>,
-    by_exe_suffix: HashMap<String, usize>,
-    by_exe_basename: HashMap<String, usize>,
-    by_normalized_name: HashMap<String, usize>,
+    by_steam_app_id: HashMap<SteamAppId, Vec<usize>>,
+    by_exe_suffix: HashMap<String, Vec<usize>>,
+    by_exe_basename: HashMap<String, BasenameEntry>,
+    by_normalized_name: HashMap<String, Vec<usize>>,
 }
 
 impl DetectableDb {
@@ -130,10 +137,10 @@ impl DetectableDb {
     /// Builds search indices from raw detectable application entries.
     #[must_use]
     pub fn from_apps(apps: Vec<DetectableApp>) -> Self {
-        let mut by_steam_app_id = HashMap::new();
-        let mut by_exe_suffix = HashMap::new();
-        let mut by_exe_basename = HashMap::new();
-        let mut by_normalized_name = HashMap::new();
+        let mut by_steam_app_id: HashMap<SteamAppId, Vec<usize>> = HashMap::new();
+        let mut by_exe_suffix: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_exe_basename: HashMap<String, BasenameEntry> = HashMap::new();
+        let mut by_normalized_name: HashMap<String, Vec<usize>> = HashMap::new();
 
         for (idx, app) in apps.iter().enumerate() {
             for sku in &app.third_party_skus {
@@ -141,18 +148,18 @@ impl DetectableDb {
                     && let Some(raw_id) = sku.id.as_deref()
                     && let Ok(parsed) = raw_id.trim().parse::<u32>()
                 {
-                    insert_preferred(&mut by_steam_app_id, SteamAppId(parsed), idx, &apps);
+                    push_unique(by_steam_app_id.entry(SteamAppId(parsed)).or_default(), idx);
                 }
             }
 
             let norm_name = normalize_title(&app.name);
             if !norm_name.is_empty() {
-                insert_preferred(&mut by_normalized_name, norm_name, idx, &apps);
+                push_unique(by_normalized_name.entry(norm_name).or_default(), idx);
             }
             for alias in &app.aliases {
                 let norm_alias = normalize_title(alias);
                 if !norm_alias.is_empty() {
-                    insert_preferred(&mut by_normalized_name, norm_alias, idx, &apps);
+                    push_unique(by_normalized_name.entry(norm_alias).or_default(), idx);
                 }
             }
 
@@ -160,9 +167,21 @@ impl DetectableDb {
                 let norm_path = normalize_exe_path(&exe.name);
                 if !norm_path.is_empty() {
                     if let Some(base) = exe_basename(&norm_path) {
-                        let _ = by_exe_basename.entry_ref(base).or_insert(idx);
+                        match by_exe_basename.entry_ref(base) {
+                            EntryRef::Vacant(slot) => {
+                                slot.insert_with_key(base.to_owned(), BasenameEntry::Unique(idx));
+                            }
+                            EntryRef::Occupied(mut slot) => {
+                                if matches!(
+                                    *slot.get(),
+                                    BasenameEntry::Unique(existing) if existing != idx
+                                ) {
+                                    *slot.get_mut() = BasenameEntry::Ambiguous;
+                                }
+                            }
+                        }
                     }
-                    let _ = by_exe_suffix.entry(norm_path).or_insert(idx);
+                    push_unique(by_exe_suffix.entry(norm_path).or_default(), idx);
                 }
             }
         }
@@ -233,7 +252,8 @@ impl DetectableDb {
         }
     }
 
-    /// Forces a fresh download of Discord's detectable DB and persists it to `cache_dir`.
+    /// Forces a fresh download of Discord's detectable DB and persists it atomically to
+    /// `cache_dir`.
     pub async fn fetch_and_save(cache_dir: &Path) -> Result<Self> {
         tokio::fs::create_dir_all(cache_dir).await?;
         let client = reqwest::Client::builder()
@@ -258,16 +278,23 @@ impl DetectableDb {
             .context("detectable DB parse task failed")??;
         let db_path = cache_dir.join("detectable.json");
         let meta_path = cache_dir.join("detectable.meta.json");
-        tokio::fs::write(&db_path, &bytes).await?;
+        write_atomic_file(&db_path, &bytes, false)
+            .await
+            .with_context(|| format!("failed writing {}", db_path.display()))?;
         let meta = CacheMeta {
             fetched_at_unix_secs: now_unix_secs(),
         };
-        tokio::fs::write(&meta_path, serde_json::to_vec(&meta)?).await?;
+        let meta_bytes = serde_json::to_vec(&meta)?;
+        write_atomic_file(&meta_path, &meta_bytes, false)
+            .await
+            .with_context(|| format!("failed writing {}", meta_path.display()))?;
         info!(count = db.len(), path = %db_path.display(), "refreshed Discord detectable DB");
         Ok(db)
     }
 
     /// Downloads a fresh detectable DB, swaps it into `db`, and updates daemon status.
+    ///
+    /// Drops the previous DB instance outside the write lock on Tokio's blocking pool.
     pub async fn refresh_shared(
         cache_dir: &Path,
         db: &parking_lot::RwLock<Self>,
@@ -275,7 +302,8 @@ impl DetectableDb {
     ) -> Result<usize> {
         let new_db = Self::fetch_and_save(cache_dir).await?;
         let count = new_db.len();
-        *db.write() = new_db;
+        let old_db = core::mem::replace(&mut *db.write(), new_db);
+        let _ = tokio::task::spawn_blocking(move || drop(old_db)).await;
         state.update_snapshot(|s| s.detectable_db_count = count);
         Ok(count)
     }
@@ -290,56 +318,21 @@ impl DetectableDb {
         custom_mappings: &HashMap<String, CustomGameMapping>,
     ) -> Option<MatchedGame> {
         if let Some(mapped) = find_custom_mapping(game, custom_mappings) {
-            let norm_path = normalize_exe_path(&mapped.executable_path);
-            let discord_app_id = mapped
-                .discord_app_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(|id| DiscordAppId(id.to_owned()));
-            if !norm_path.is_empty() {
-                match RelativeExePath::parse(&norm_path) {
-                    Ok(relative_exe_path) => {
-                        return Some(MatchedGame {
-                            name: mapped.display_name.clone(),
-                            match_source: MatchSource::CustomMapping,
-                            strategy: PresenceStrategy::Stub(StubTarget {
-                                relative_exe_path,
-                                arguments: mapped.arguments.clone(),
-                                discord_app_id,
-                            }),
-                        });
-                    }
-                    Err(err) => {
-                        warn!(
-                            error = %err,
-                            game = %mapped.display_name,
-                            path = %mapped.executable_path,
-                            "custom mapping executable_path is invalid"
-                        );
-                    }
-                }
-            }
-            if let Some(discord_app_id) = discord_app_id {
-                return Some(MatchedGame {
-                    name: mapped.display_name.clone(),
-                    match_source: MatchSource::CustomMapping,
-                    strategy: PresenceStrategy::RpcFallback { discord_app_id },
-                });
-            }
-            warn!(
-                game = %mapped.display_name,
-                "custom mapping has neither a valid executable_path nor a discord_app_id"
-            );
-            return None;
+            return build_custom_match(mapped);
         }
 
+        let norm_exe_name = normalize_exe_path(&game.exe_name);
         let mut ipc_fallback: Option<MatchedGame> = None;
 
         // 1. Exact Steam AppID SKU match
         if let Some(app_id) = game.app_id
-            && let Some(&idx) = self.by_steam_app_id.get(&app_id)
-            && let Some(matched) = self.build_match(idx, pc_os, MatchSource::SteamAppId)
+            && let Some(candidates) = self.by_steam_app_id.get(&app_id)
+            && let Some(matched) = self.best_candidate_match(
+                candidates,
+                pc_os,
+                &norm_exe_name,
+                MatchSource::SteamAppId,
+            )
         {
             if matches!(matched.strategy, PresenceStrategy::Stub(_)) {
                 return Some(matched);
@@ -350,8 +343,13 @@ impl DetectableDb {
         // 2. Executable suffix match (e.g., `game/eldenring.exe`)
         let norm_exe_path = normalize_exe_path(&game.exe_path);
         for suffix in candidate_suffixes(&norm_exe_path) {
-            if let Some(&idx) = self.by_exe_suffix.get(suffix)
-                && let Some(matched) = self.build_match(idx, pc_os, MatchSource::ExecutableSuffix)
+            if let Some(candidates) = self.by_exe_suffix.get(suffix)
+                && let Some(matched) = self.best_candidate_match(
+                    candidates,
+                    pc_os,
+                    &norm_exe_name,
+                    MatchSource::ExecutableSuffix,
+                )
             {
                 if matches!(matched.strategy, PresenceStrategy::Stub(_)) {
                     return Some(matched);
@@ -360,10 +358,15 @@ impl DetectableDb {
             }
         }
 
-        // 3. Executable basename match (e.g., `eldenring.exe`)
-        let norm_base = normalize_exe_path(&game.exe_name);
-        if let Some(&idx) = self.by_exe_basename.get(&norm_base)
-            && let Some(matched) = self.build_match(idx, pc_os, MatchSource::ExecutableBasename)
+        // 3. Normalized game title / alias match (before basename to avoid generic exe collisions)
+        let norm_title = normalize_title(&game.name);
+        if let Some(candidates) = self.by_normalized_name.get(&norm_title)
+            && let Some(matched) = self.best_candidate_match(
+                candidates,
+                pc_os,
+                &norm_exe_name,
+                MatchSource::TitleOrAlias,
+            )
         {
             if matches!(matched.strategy, PresenceStrategy::Stub(_)) {
                 return Some(matched);
@@ -371,10 +374,10 @@ impl DetectableDb {
             ipc_fallback.get_or_insert(matched);
         }
 
-        // 4. Normalized game title / alias match
-        let norm_title = normalize_title(&game.name);
-        if let Some(&idx) = self.by_normalized_name.get(&norm_title)
-            && let Some(matched) = self.build_match(idx, pc_os, MatchSource::TitleOrAlias)
+        // 4. Unique executable basename match (skips ambiguous names claimed by multiple apps)
+        if let Some(BasenameEntry::Unique(idx)) = self.by_exe_basename.get(&norm_exe_name)
+            && let Some((_score, matched)) =
+                self.build_match(*idx, pc_os, &norm_exe_name, MatchSource::ExecutableBasename)
         {
             if matches!(matched.strategy, PresenceStrategy::Stub(_)) {
                 return Some(matched);
@@ -385,20 +388,35 @@ impl DetectableDb {
         ipc_fallback
     }
 
+    fn best_candidate_match(
+        &self,
+        candidates: &[usize],
+        pc_os: OsKind,
+        game_exe_name: &str,
+        match_source: MatchSource,
+    ) -> Option<MatchedGame> {
+        candidates
+            .iter()
+            .filter_map(|&idx| self.build_match(idx, pc_os, game_exe_name, match_source))
+            .max_by_key(|(score, _)| *score)
+            .map(|(_score, matched)| matched)
+    }
+
     fn build_match(
         &self,
         idx: usize,
         pc_os: OsKind,
+        game_exe_name: &str,
         match_source: MatchSource,
-    ) -> Option<MatchedGame> {
+    ) -> Option<(u8, MatchedGame)> {
         let app = self.apps.get(idx)?;
         let app_id = (!app.id.trim().is_empty()).then(|| DiscordAppId(app.id.clone()));
-        if let Some(exe) = select_executable(&app.executables, pc_os) {
-            let norm = normalize_exe_path(&exe.name);
-            if !norm.is_empty()
-                && let Ok(relative_exe_path) = RelativeExePath::parse(&norm)
-            {
-                return Some(MatchedGame {
+        if let Some((score, exe, relative_exe_path)) =
+            select_executable(&app.executables, pc_os, game_exe_name)
+        {
+            return Some((
+                score,
+                MatchedGame {
                     name: app.name.clone(),
                     match_source,
                     strategy: PresenceStrategy::Stub(StubTarget {
@@ -406,37 +424,71 @@ impl DetectableDb {
                         arguments: exe.arguments.clone(),
                         discord_app_id: app_id,
                     }),
-                });
-            }
+                },
+            ));
         }
-        Some(MatchedGame {
-            name: app.name.clone(),
-            match_source,
-            strategy: PresenceStrategy::RpcFallback {
-                discord_app_id: app_id?,
+        Some((
+            10,
+            MatchedGame {
+                name: app.name.clone(),
+                match_source,
+                strategy: PresenceStrategy::RpcFallback {
+                    discord_app_id: app_id?,
+                },
             },
-        })
+        ))
     }
 }
 
-fn insert_preferred<K>(map: &mut HashMap<K, usize>, key: K, idx: usize, apps: &[DetectableApp])
-where
-    K: core::hash::Hash + Eq,
-{
-    match map.entry(key) {
-        Entry::Vacant(slot) => {
-            slot.insert(idx);
-        }
-        Entry::Occupied(mut slot) => {
-            let existing_has_exe = apps
-                .get(*slot.get())
-                .is_some_and(|a| !a.executables.is_empty());
-            let candidate_has_exe = apps.get(idx).is_some_and(|a| !a.executables.is_empty());
-            if !existing_has_exe && candidate_has_exe {
-                slot.insert(idx);
+fn push_unique(vec: &mut Vec<usize>, idx: usize) {
+    if vec.last().copied() != Some(idx) && !vec.contains(&idx) {
+        vec.push(idx);
+    }
+}
+
+fn build_custom_match(mapped: &CustomGameMapping) -> Option<MatchedGame> {
+    let norm_path = normalize_exe_path(&mapped.executable_path);
+    let discord_app_id = mapped
+        .discord_app_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| DiscordAppId(id.to_owned()));
+    if !norm_path.is_empty() {
+        match RelativeExePath::parse(&norm_path) {
+            Ok(relative_exe_path) => {
+                return Some(MatchedGame {
+                    name: mapped.display_name.clone(),
+                    match_source: MatchSource::CustomMapping,
+                    strategy: PresenceStrategy::Stub(StubTarget {
+                        relative_exe_path,
+                        arguments: mapped.arguments.clone(),
+                        discord_app_id,
+                    }),
+                });
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    game = %mapped.display_name,
+                    path = %mapped.executable_path,
+                    "custom mapping executable_path is invalid"
+                );
             }
         }
     }
+    if let Some(discord_app_id) = discord_app_id {
+        return Some(MatchedGame {
+            name: mapped.display_name.clone(),
+            match_source: MatchSource::CustomMapping,
+            strategy: PresenceStrategy::RpcFallback { discord_app_id },
+        });
+    }
+    warn!(
+        game = %mapped.display_name,
+        "custom mapping has neither a valid executable_path nor a discord_app_id"
+    );
+    None
 }
 
 fn find_custom_mapping<'a>(
@@ -452,44 +504,54 @@ fn find_custom_mapping<'a>(
             return Some(mapping);
         }
     }
-    if let Some(mapping) = custom_mappings.get(game.exe_name.as_str()) {
-        return Some(mapping);
-    }
-    if let Some(mapping) = custom_mappings.get(game.exe_name.to_ascii_lowercase().as_str()) {
-        return Some(mapping);
-    }
-    custom_mappings.get(game.name.as_str())
+    custom_mappings
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(&game.exe_name))
+        .or_else(|| {
+            custom_mappings
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(&game.name))
+        })
+        .map(|(_, mapping)| mapping)
 }
 
-/// Selects the best executable rule for `pc_os`.
+/// Selects the highest-scoring valid executable rule for `pc_os`.
 ///
-/// On Linux, native `os == "linux"` entries are preferred first; if none exist
-/// (as is common for Proton/Windows-only games), we fall back to `os == "win32"`
-/// so the Linux ELF stub spawns at the `.exe` subpath.
-fn select_executable(
-    executables: &[DetectableExecutable],
+/// On Linux and macOS, native entries are preferred first; if none exist, we fall back to
+/// `win32` entries so the stub spawns at the Windows `.exe` subpath.
+fn select_executable<'a>(
+    executables: &'a [DetectableExecutable],
     pc_os: OsKind,
-) -> Option<&DetectableExecutable> {
+    game_exe_name: &str,
+) -> Option<(u8, &'a DetectableExecutable, RelativeExePath)> {
+    let win_os = OsKind::Windows.as_discord_os();
     let preferred_os: &[&str] = match pc_os {
-        OsKind::Windows => &["win32"],
-        OsKind::Linux | OsKind::Other => &["linux", "win32"],
-        OsKind::MacOs => &["darwin", "win32"],
+        OsKind::Windows => &[win_os],
+        OsKind::Linux => &[OsKind::Linux.as_discord_os(), win_os],
+        OsKind::MacOs => &[OsKind::MacOs.as_discord_os(), win_os],
+        OsKind::Other => &["linux", win_os],
     };
 
-    for os in preferred_os {
-        if let Some(exe) = executables
-            .iter()
-            .find(|e| e.os.eq_ignore_ascii_case(os) && !e.is_launcher)
-        {
-            return Some(exe);
-        }
-    }
-    for os in preferred_os {
-        if let Some(exe) = executables.iter().find(|e| e.os.eq_ignore_ascii_case(os)) {
-            return Some(exe);
-        }
-    }
-    None
+    executables
+        .iter()
+        .filter_map(|exe| {
+            let os_rank = preferred_os
+                .iter()
+                .position(|target| exe.os.eq_ignore_ascii_case(target))?;
+            let norm = normalize_exe_path(&exe.name);
+            let rel_path = RelativeExePath::parse(&norm).ok()?;
+            let mut score = match (os_rank, exe.is_launcher) {
+                (0, false) => 50_u8,
+                (_, false) => 40_u8,
+                (0, true) => 30_u8,
+                (_, true) => 20_u8,
+            };
+            if !game_exe_name.is_empty() && exe_basename(&norm) == Some(game_exe_name) {
+                score += 1;
+            }
+            Some((score, exe, rel_path))
+        })
+        .max_by_key(|(score, _, _)| *score)
 }
 
 fn normalize_exe_path(raw: &str) -> String {
@@ -629,11 +691,11 @@ mod tests {
     }
 
     #[test]
-    fn custom_mapping_takes_priority() {
+    fn custom_mapping_takes_priority_case_insensitively() {
         let db = sample_db();
         let mut custom = HashMap::new();
         custom.insert(
-            "mygame.exe".to_owned(),
+            "MyGame.EXE".to_owned(),
             CustomGameMapping {
                 discord_app_id: Some("999".to_owned()),
                 display_name: "My Custom Game".to_owned(),
@@ -700,13 +762,15 @@ mod tests {
     }
 
     #[test]
-    fn prefers_entry_with_executables_over_earlier_empty_entry() {
+    fn prefers_os_compatible_candidate_over_earlier_darwin_only_entry() {
         let json = r#"[
             {
                 "id": "100",
                 "name": "Shared Game",
                 "aliases": [],
-                "executables": [],
+                "executables": [
+                    { "name": "shared/game.app", "os": "darwin", "is_launcher": false }
+                ],
                 "third_party_skus": [
                     { "distributor": "steam", "id": "777" }
                 ]
@@ -734,14 +798,106 @@ mod tests {
             is_non_steam: false,
             launch_args: vec![],
         };
+        for os in [OsKind::Windows, OsKind::Linux] {
+            let matched = db
+                .resolve_game(&game, os, &HashMap::new())
+                .expect("match preferred win32 entry");
+            assert!(matches!(
+                matched.strategy,
+                PresenceStrategy::Stub(ref target)
+                    if target.discord_app_id == Some(DiscordAppId("200".to_owned()))
+                        && target.relative_exe_path.as_path() == Path::new("shared/game.exe")
+            ));
+        }
+    }
+
+    #[test]
+    fn matches_title_before_ambiguous_generic_basename() {
+        let json = r#"[
+            {
+                "id": "10",
+                "name": "Unrelated App A",
+                "aliases": [],
+                "executables": [{ "name": "a/game.exe", "os": "win32", "is_launcher": false }],
+                "third_party_skus": []
+            },
+            {
+                "id": "20",
+                "name": "Unrelated App B",
+                "aliases": [],
+                "executables": [{ "name": "b/game.exe", "os": "win32", "is_launcher": false }],
+                "third_party_skus": []
+            },
+            {
+                "id": "30",
+                "name": "Real Game",
+                "aliases": [],
+                "executables": [{ "name": "real/launcher.exe", "os": "win32", "is_launcher": false }],
+                "third_party_skus": []
+            }
+        ]"#;
+        let db = DetectableDb::from_json_bytes(json.as_bytes()).expect("parse db");
+        let game = GameInfo {
+            app_id: None,
+            name: "Real Game".to_owned(),
+            install_dir: None,
+            exe_path: "Z:\\other\\game.exe".to_owned(),
+            exe_name: "game.exe".to_owned(),
+            is_proton: true,
+            is_non_steam: true,
+            launch_args: vec![],
+        };
         let matched = db
-            .resolve_game(&game, OsKind::Linux, &HashMap::new())
-            .expect("match preferred entry");
+            .resolve_game(&game, OsKind::Windows, &HashMap::new())
+            .expect("match by title");
+        assert_eq!(matched.name, "Real Game");
+        assert_eq!(matched.match_source, MatchSource::TitleOrAlias);
+
+        let unknown = GameInfo {
+            name: "Totally Unknown".to_owned(),
+            ..game
+        };
+        assert!(
+            db.resolve_game(&unknown, OsKind::Windows, &HashMap::new())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn skips_empty_executable_rule_and_tie_breaks_on_game_exe_name() {
+        let json = r#"[
+            {
+                "id": "40",
+                "name": "Tie Break Game",
+                "aliases": [],
+                "executables": [
+                    { "name": "   ", "os": "win32", "is_launcher": false },
+                    { "name": "tie/first.exe", "os": "win32", "is_launcher": false },
+                    { "name": "tie/second.exe", "os": "win32", "is_launcher": false }
+                ],
+                "third_party_skus": [
+                    { "distributor": "steam", "id": "888" }
+                ]
+            }
+        ]"#;
+        let db = DetectableDb::from_json_bytes(json.as_bytes()).expect("parse db");
+        let game = GameInfo {
+            app_id: Some(SteamAppId(888)),
+            name: "Tie Break Game".to_owned(),
+            install_dir: None,
+            exe_path: "Z:\\tie\\second.exe".to_owned(),
+            exe_name: "second.exe".to_owned(),
+            is_proton: true,
+            is_non_steam: false,
+            launch_args: vec![],
+        };
+        let matched = db
+            .resolve_game(&game, OsKind::Windows, &HashMap::new())
+            .expect("match valid second exe");
         assert!(matches!(
             matched.strategy,
             PresenceStrategy::Stub(ref target)
-                if target.discord_app_id == Some(DiscordAppId("200".to_owned()))
-                    && target.relative_exe_path.as_path() == Path::new("shared/game.exe")
+                if target.relative_exe_path.as_path() == Path::new("tie/second.exe")
         ));
     }
 }
