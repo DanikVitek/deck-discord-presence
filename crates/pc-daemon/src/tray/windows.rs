@@ -143,15 +143,20 @@ pub async fn spawn(
 
                 if rx.has_changed().unwrap_or(false) {
                     let snap = rx.borrow_and_update();
-                    win32_tray.status_item.set_text(format_status_line(&snap));
-                    win32_tray.detail_item.set_text(format_detail_line(&snap));
-                    win32_tray.pair_item.set_text(format_pairing_label(&snap));
-                    win32_tray
-                        .autostart_item
-                        .set_checked(snap.autostart_enabled);
-                    let _ = win32_tray.tray.set_tooltip(Some(format_status_line(&snap)));
+                    let status_line = format_status_line(&snap);
+                    let detail_line = format_detail_line(&snap);
+                    let pairing_label = format_pairing_label(&snap);
+                    let autostart_enabled = snap.autostart_enabled;
+                    let icon_kind = icon_kind_for(&snap);
+                    drop(snap);
+
+                    win32_tray.status_item.set_text(&status_line);
+                    win32_tray.detail_item.set_text(detail_line);
+                    win32_tray.pair_item.set_text(pairing_label);
+                    win32_tray.autostart_item.set_checked(autostart_enabled);
+                    let _ = win32_tray.tray.set_tooltip(Some(status_line));
                     if let Ok(next_icon) = Icon::from_rgba(
-                        rgba_icon(icon_kind_for(&snap)).to_vec(),
+                        rgba_icon(icon_kind).to_vec(),
                         u32::from(ICON_SIZE),
                         u32::from(ICON_SIZE),
                     ) {
