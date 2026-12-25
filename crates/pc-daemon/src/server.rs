@@ -146,6 +146,7 @@ impl ActiveConnection {
         drop(self.out_tx);
         self.writer_task.abort();
         let _ = self.writer_task.await;
+        self.ipc_tasks.abort_all();
         while self.ipc_tasks.join_next().await.is_some() {}
     }
 }
@@ -852,7 +853,11 @@ async fn run_ipc_bridge(
             incoming = to_ipc_rx.recv() => {
                 match incoming {
                     Some(bytes) => {
-                        if ipc_write.write_all(&bytes).await.is_err() {
+                        let write_ok = tokio::select! {
+                            () = shutdown.cancelled() => false,
+                            res = ipc_write.write_all(&bytes) => res.is_ok(),
+                        };
+                        if !write_ok {
                             break;
                         }
                         let _ = ipc_write.flush().await;
