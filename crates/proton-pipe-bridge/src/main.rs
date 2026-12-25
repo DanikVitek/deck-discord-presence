@@ -5,13 +5,18 @@
 //! relaying over loopback avoids Unix-socket bind-mount failures across
 //! Proton container boundaries.
 
+use std::io;
+
 #[cfg(windows)]
 mod win_bridge {
     use core::net::{
         Ipv4Addr,
         SocketAddr,
     };
-    use std::io;
+    use std::{
+        env,
+        io,
+    };
 
     use tokio::io::copy_bidirectional;
     use tokio::net::TcpStream;
@@ -21,7 +26,7 @@ mod win_bridge {
     const DEFAULT_PORT: u16 = 48722;
 
     fn parse_port() -> u16 {
-        let mut args = std::env::args().skip(1);
+        let mut args = env::args().skip(1);
         while let Some(arg) = args.next() {
             if arg == "--port"
                 && let Some(val) = args.next()
@@ -30,7 +35,7 @@ mod win_bridge {
                 return port;
             }
         }
-        std::env::var("DECK_DISCORD_BRIDGE_PORT")
+        env::var("DECK_DISCORD_BRIDGE_PORT")
             .ok()
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(DEFAULT_PORT)
@@ -60,12 +65,11 @@ mod win_bridge {
     }
 }
 
-fn main() -> std::io::Result<()> {
+fn main() -> io::Result<()> {
     cfg_select! {
         windows => {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
                 .build()?;
             runtime.block_on(win_bridge::run())
         }

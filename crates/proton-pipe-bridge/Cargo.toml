@@ -10,7 +10,7 @@ name = "deck-discord-pipe-bridge"
 path = "src/main.rs"
 
 [target.'cfg(windows)'.dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util"] }
+tokio = { workspace = true, features = ["rt", "net", "io-util"] }
 
 [lints]
 workspace = true
