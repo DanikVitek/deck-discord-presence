@@ -1,0 +1,299 @@
+[config]
+min_version = "0.37.0"
+default_to_workspace = false
+skip_core_tasks = true
+
+[env]
+CARGO_TERM_COLOR = "always"
+RUSTDOCFLAGS = "-D warnings"
+WIN_TARGET = "x86_64-pc-windows-msvc"
+WIN_RUNNER = "wine64"
+WINEDEBUG = "-all"
+WINEPREFIX = { value = "${CARGO_MAKE_WORKING_DIRECTORY}/target/wineprefix", condition = { env_not_set = ["WINEPREFIX"] } }
+
+# ---------------------------------------------------------------------------
+# Entrypoints
+# ---------------------------------------------------------------------------
+
+[tasks.default]
+description = "Run the full cross-platform CI pipeline (format, Linux, Windows)"
+category = "CI"
+alias = "ci"
+
+[tasks.ci]
+description = "Run formatting check, Linux suite, and Windows cross-compile/test suite"
+category = "CI"
+dependencies = [
+    "fmt-check",
+    "ci-linux",
+    "ci-windows",
+]
+
+[tasks.clippy]
+description = "Run Clippy for Linux (when on Linux) and Windows targets"
+category = "Check"
+dependencies = [
+    "clippy-linux",
+    "clippy-windows",
+]
+
+[tasks.test]
+description = "Run tests for Linux (when on Linux) and Windows targets"
+category = "Test"
+dependencies = [
+    "test-linux",
+    "test-windows",
+]
+
+[tasks.doc]
+description = "Build rustdoc with warnings denied for Linux and Windows targets"
+category = "Documentation"
+dependencies = [
+    "doc-linux",
+    "doc-windows",
+]
+
+# ---------------------------------------------------------------------------
+# Formatting
+# ---------------------------------------------------------------------------
+
+[tasks.fmt]
+description = "Format the workspace with nightly rustfmt"
+category = "Format"
+toolchain = "nightly"
+command = "cargo"
+args = ["fmt", "--all"]
+
+[tasks.fmt-check]
+description = "Verify workspace formatting with nightly rustfmt"
+category = "Format"
+toolchain = "nightly"
+command = "cargo"
+args = ["fmt", "--all", "--", "--check"]
+
+# ---------------------------------------------------------------------------
+# Linux Native Pipeline
+# ---------------------------------------------------------------------------
+
+[tasks.ci-linux]
+description = "Run Linux Clippy, tests, and rustdoc"
+category = "Linux"
+condition = { platforms = ["linux"] }
+dependencies = [
+    "clippy-linux",
+    "test-linux",
+    "doc-linux",
+]
+
+[tasks.clippy-linux]
+description = "Run Clippy across all Linux workspace targets"
+category = "Linux"
+condition = { platforms = ["linux"] }
+command = "cargo"
+args = ["clippy", "--locked", "--all-targets", "--", "-D", "warnings"]
+
+[tasks.test-linux]
+description = "Run all Linux unit and end-to-end tests"
+category = "Linux"
+condition = { platforms = ["linux"] }
+command = "cargo"
+args = ["test", "--locked"]
+
+[tasks.doc-linux]
+description = "Check Linux rustdoc generation with warnings denied"
+category = "Linux"
+condition = { platforms = ["linux"] }
+command = "cargo"
+args = ["doc", "--locked", "--no-deps"]
+
+# ---------------------------------------------------------------------------
+# Windows Cross-Compile & Test Pipeline (cargo-xwin + Wine on Unix, native on Windows)
+# ---------------------------------------------------------------------------
+
+[tasks.ensure-win-target]
+private = true
+condition = { platforms = ["linux", "mac"] }
+script_runner = "@duckscript"
+script = '''
+targets = exec --fail-on-error rustup target list --installed
+win_target = get_env WIN_TARGET
+installed = contains ${targets.stdout} ${win_target}
+if not ${installed}
+    echo "Installing rustup target ${win_target}..."
+    exec --fail-on-error rustup target add ${win_target}
+end
+'''
+
+[tasks.ensure-wineprefix]
+private = true
+condition = { platforms = ["linux", "mac"] }
+script_runner = "@duckscript"
+script = '''
+prefix = get_env WINEPREFIX
+mkdir ${prefix}
+'''
+
+[tasks.ci-windows]
+description = "Run Windows Clippy, tests, and rustdoc (cross-compiled via cargo-xwin + Wine on Unix)"
+category = "Windows"
+dependencies = [
+    "clippy-windows",
+    "test-windows",
+    "doc-windows",
+]
+
+[tasks.clippy-windows]
+description = "Run Clippy for Windows crates via cargo-xwin (native on Windows)"
+category = "Windows"
+windows_alias = "clippy-windows-native"
+install_crate = { crate_name = "cargo-xwin", binary = "cargo-xwin", test_arg = ["--version"] }
+dependencies = ["ensure-win-target"]
+command = "cargo"
+args = [
+    "xwin",
+    "clippy",
+    "--locked",
+    "--target",
+    "${WIN_TARGET}",
+    "-p",
+    "deck-discord-protocol",
+    "-p",
+    "deck-discord-stub",
+    "-p",
+    "deck-discord-pc",
+    "-p",
+    "deck-discord-pipe-bridge",
+    "--all-targets",
+    "--",
+    "-D",
+    "warnings",
+]
+
+[tasks.clippy-windows-native]
+private = true
+condition = { platforms = ["windows"] }
+command = "cargo"
+args = [
+    "clippy",
+    "--locked",
+    "-p",
+    "deck-discord-protocol",
+    "-p",
+    "deck-discord-stub",
+    "-p",
+    "deck-discord-pc",
+    "-p",
+    "deck-discord-pipe-bridge",
+    "--all-targets",
+    "--",
+    "-D",
+    "warnings",
+]
+
+[tasks.build-windows-tests]
+description = "Cross-compile Windows test executables without running them"
+category = "Windows"
+condition = { platforms = ["linux", "mac"] }
+install_crate = { crate_name = "cargo-xwin", binary = "cargo-xwin", test_arg = ["--version"] }
+dependencies = ["ensure-win-target"]
+command = "cargo"
+args = [
+    "xwin",
+    "test",
+    "--locked",
+    "--target",
+    "${WIN_TARGET}",
+    "-p",
+    "deck-discord-protocol",
+    "-p",
+    "deck-discord-stub",
+    "-p",
+    "deck-discord-pc",
+    "-p",
+    "deck-discord-pipe-bridge",
+    "--no-run",
+]
+
+[tasks.test-windows]
+description = "Cross-compile and execute Windows tests under Wine (native on Windows)"
+category = "Windows"
+windows_alias = "test-windows-native"
+install_crate = { crate_name = "cargo-xwin", binary = "cargo-xwin", test_arg = ["--version"] }
+dependencies = [
+    "ensure-win-target",
+    "ensure-wineprefix",
+]
+env = { CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER = "${WIN_RUNNER}" }
+command = "cargo"
+args = [
+    "xwin",
+    "test",
+    "--locked",
+    "--target",
+    "${WIN_TARGET}",
+    "-p",
+    "deck-discord-protocol",
+    "-p",
+    "deck-discord-stub",
+    "-p",
+    "deck-discord-pc",
+    "-p",
+    "deck-discord-pipe-bridge",
+]
+
+[tasks.test-windows-native]
+private = true
+condition = { platforms = ["windows"] }
+command = "cargo"
+args = [
+    "test",
+    "--locked",
+    "-p",
+    "deck-discord-protocol",
+    "-p",
+    "deck-discord-stub",
+    "-p",
+    "deck-discord-pc",
+    "-p",
+    "deck-discord-pipe-bridge",
+]
+
+[tasks.doc-windows]
+description = "Check Windows rustdoc generation with warnings denied"
+category = "Windows"
+windows_alias = "doc-windows-native"
+dependencies = ["ensure-win-target"]
+command = "cargo"
+args = [
+    "doc",
+    "--locked",
+    "--no-deps",
+    "--target",
+    "${WIN_TARGET}",
+    "-p",
+    "deck-discord-protocol",
+    "-p",
+    "deck-discord-stub",
+    "-p",
+    "deck-discord-pc",
+    "-p",
+    "deck-discord-pipe-bridge",
+]
+
+[tasks.doc-windows-native]
+private = true
+condition = { platforms = ["windows"] }
+command = "cargo"
+args = [
+    "doc",
+    "--locked",
+    "--no-deps",
+    "-p",
+    "deck-discord-protocol",
+    "-p",
+    "deck-discord-stub",
+    "-p",
+    "deck-discord-pc",
+    "-p",
+    "deck-discord-pipe-bridge",
+]
