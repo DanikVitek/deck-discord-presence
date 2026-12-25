@@ -17,6 +17,7 @@ class Plugin:
 		self._pending: dict[int, asyncio.Future[Any]] = {}
 		self._next_id: int = 1
 		self._write_lock = asyncio.Lock()
+		self._lifecycle_lock = asyncio.Lock()
 
 	def _binary_path(self) -> Path:
 		return Path(decky.DECKY_PLUGIN_DIR) / "bin" / "deck-discord-deck"
@@ -33,7 +34,11 @@ class Plugin:
 		await self._stop_daemon()
 
 	async def _start_daemon(self) -> None:
-		await self._stop_daemon()
+		async with self._lifecycle_lock:
+			await self._start_daemon_locked()
+
+	async def _start_daemon_locked(self) -> None:
+		await self._stop_daemon_locked()
 		binary = self._binary_path()
 		if not binary.is_file():
 			decky.logger.error("Rust backend binary missing: %s", binary)
@@ -59,6 +64,7 @@ class Plugin:
 			stdin=asyncio.subprocess.PIPE,
 			stdout=asyncio.subprocess.PIPE,
 			stderr=asyncio.subprocess.PIPE,
+			limit=1024 * 1024,
 		)
 		if proc.stdin is None or proc.stdout is None or proc.stderr is None:
 			proc.terminate()
@@ -78,6 +84,10 @@ class Plugin:
 		self._pending.clear()
 
 	async def _stop_daemon(self) -> None:
+		async with self._lifecycle_lock:
+			await self._stop_daemon_locked()
+
+	async def _stop_daemon_locked(self) -> None:
 		proc = self._proc
 		self._proc = None
 
@@ -177,8 +187,9 @@ class Plugin:
 			await self._proc.stdin.drain()
 
 	async def _rpc(self, method: str, params: dict[str, Any] | None = None) -> Any:
-		if self._proc is None or self._proc.returncode is not None:
-			await self._start_daemon()
+		async with self._lifecycle_lock:
+			if self._proc is None or self._proc.returncode is not None:
+				await self._start_daemon_locked()
 		if self._proc is None or self._proc.returncode is not None:
 			raise RuntimeError(f"Rust daemon binary missing at {self._binary_path()}")
 

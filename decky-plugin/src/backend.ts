@@ -64,10 +64,16 @@ export interface PcStatusSnapshot {
   detectable_db_count: number;
 }
 
+export interface ConnectedPeer {
+  hostname: string;
+  os: OsKind;
+}
+
 export interface DeckStateSnapshot {
   connection_state: ConnectionState;
   last_error?: string;
   config: ConfigView;
+  connected_peer?: ConnectedPeer;
   active_game?: GameInfo;
   pc_status?: PcStatusSnapshot;
   local_ipc_clients: number;

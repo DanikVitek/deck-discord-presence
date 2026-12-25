@@ -27,8 +27,10 @@ function formatConnectionBadge(status: ConnectionState): {
 
 export const StatusSection: FC<StatusSectionProps> = ({ state }) => {
   const badge = formatConnectionBadge(state.connection_state);
-  const pcLabel = state.config.pc_hostname
-    ? `${state.config.pc_hostname}${state.config.pc_os ? ` (${state.config.pc_os})` : ""}`
+  const peerHostname = state.connected_peer?.hostname ?? state.config.pc_hostname;
+  const peerOs = state.connected_peer?.os ?? state.config.pc_os;
+  const pcLabel = peerHostname
+    ? `${peerHostname}${peerOs ? ` (${peerOs})` : ""}`
     : state.config.pc_host ?? "None";
 
   const gameLabel = state.active_game
