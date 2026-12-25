@@ -6,8 +6,10 @@ pub mod linux;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
+use core::fmt;
 #[cfg(all(unix, not(target_os = "macos")))]
 use core::time::Duration;
+use std::borrow::Cow;
 
 use deck_discord_protocol::PcPresenceState;
 use tracing::warn;
@@ -42,16 +44,16 @@ pub const fn icon_kind_for(snapshot: &StatusSnapshot) -> TrayIconKind {
 
 /// Formats the primary status label displayed at the top of the tray menu.
 #[must_use]
-pub fn format_status_line(snapshot: &StatusSnapshot) -> String {
+pub fn format_status_line(snapshot: &StatusSnapshot) -> Cow<'static, str> {
     let Some(ref session) = snapshot.deck_session else {
-        return "Deck: Waiting for connection".to_owned();
+        return Cow::Borrowed("Deck: Waiting for connection");
     };
     if let Some(game) = session.presence.matched_game_name() {
-        format!("Deck: Connected — {game}")
+        Cow::Owned(format!("Deck: Connected — {game}"))
     } else if let Some(ref game) = session.deck_game_name {
-        format!("Deck: Playing {game} (unmatched)")
+        Cow::Owned(format!("Deck: Playing {game} (unmatched)"))
     } else {
-        "Deck: Connected (Idle)".to_owned()
+        Cow::Borrowed("Deck: Connected (Idle)")
     }
 }
 
@@ -78,27 +80,29 @@ pub fn format_detail_line(snapshot: &StatusSnapshot) -> String {
     )
 }
 
-/// Formats a 6-digit ASCII PIN as `XXX-XXX` for easy reading in notifications and menus.
+/// Formats a 6-digit ASCII PIN as `XXX-XXX` lazily for notifications, menus, and logs.
 #[must_use]
-pub fn format_pin(pin: &str) -> String {
-    if pin.is_ascii() && pin.len() == 6 {
-        format!("{}-{}", &pin[..3], &pin[3..])
-    } else {
-        pin.to_owned()
-    }
+pub fn format_pin(pin: &str) -> impl fmt::Display + '_ {
+    fmt::from_fn(move |f| {
+        if pin.is_ascii() && pin.len() == 6 {
+            write!(f, "{}-{}", &pin[..3], &pin[3..])
+        } else {
+            f.write_str(pin)
+        }
+    })
 }
 
 /// Formats the pairing menu item label showing either the active countdown PIN or open prompt.
 #[must_use]
-pub fn format_pairing_label(snapshot: &StatusSnapshot) -> String {
+pub fn format_pairing_label(snapshot: &StatusSnapshot) -> Cow<'static, str> {
     if let Some(ref pairing) = snapshot.pairing {
-        format!(
+        Cow::Owned(format!(
             "Pairing PIN: {} ({}s left)",
             format_pin(&pairing.pin),
             pairing.secs_left
-        )
+        ))
     } else {
-        "Open Pairing Window (5 min)".to_owned()
+        Cow::Borrowed("Open Pairing Window (5 min)")
     }
 }
 

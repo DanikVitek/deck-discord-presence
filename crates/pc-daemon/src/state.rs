@@ -1,3 +1,7 @@
+use core::sync::atomic::{
+    AtomicU64,
+    Ordering,
+};
 use core::time::Duration;
 use std::sync::Arc;
 use std::time::Instant;
@@ -87,12 +91,6 @@ struct PairingWindow {
     failed_attempts: u32,
 }
 
-#[derive(Debug)]
-struct InnerState {
-    snapshot: StatusSnapshot,
-    pairing: Option<PairingWindow>,
-}
-
 /// Thread-safe shared state coordinating the TCP server, discovery, control socket, and tray.
 #[derive(Debug)]
 pub struct DaemonState {
@@ -101,7 +99,8 @@ pub struct DaemonState {
     pc_os: OsKind,
     tcp_port: u16,
     auth_token: String,
-    inner: Mutex<InnerState>,
+    pairing: Mutex<Option<PairingWindow>>,
+    db_generation: AtomicU64,
     tx: watch::Sender<StatusSnapshot>,
 }
 
@@ -122,17 +121,15 @@ impl DaemonState {
             autostart_enabled,
             ..StatusSnapshot::default()
         };
-        let (tx, _rx) = watch::channel(snapshot.clone());
+        let (tx, _rx) = watch::channel(snapshot);
         Arc::new(Self {
             pc_id,
             pc_hostname,
             pc_os: OsKind::current(),
             tcp_port,
             auth_token,
-            inner: Mutex::new(InnerState {
-                snapshot,
-                pairing: None,
-            }),
+            pairing: Mutex::new(None),
+            db_generation: AtomicU64::new(0),
             tx,
         })
     }
@@ -143,25 +140,54 @@ impl DaemonState {
         self.tx.subscribe()
     }
 
-    /// Returns a cloned snapshot without acquiring the state mutex.
+    /// Borrows the current [`StatusSnapshot`] without cloning it.
+    ///
+    /// Callers must drop the returned [`watch::Ref`] before mutating [`DaemonState`] or locking
+    /// internal state.
+    #[must_use]
+    pub fn borrow_snapshot(&self) -> watch::Ref<'_, StatusSnapshot> {
+        self.tx.borrow()
+    }
+
+    /// Returns a cloned snapshot without acquiring the pairing mutex.
     #[must_use]
     pub fn snapshot(&self) -> StatusSnapshot {
         self.tx.borrow().clone()
     }
 
+    /// Returns the wire [`PcStatusSnapshot`] without cloning the full [`StatusSnapshot`].
+    #[must_use]
+    pub fn pc_status(&self) -> PcStatusSnapshot {
+        self.tx.borrow().to_pc_status()
+    }
+
+    /// Returns the monotonic generation bumped whenever the detectable DB count is refreshed.
+    #[must_use]
+    pub fn db_generation(&self) -> u64 {
+        self.db_generation.load(Ordering::Acquire)
+    }
+
+    /// Records the refreshed detectable DB entry count and advances [`Self::db_generation`].
+    pub fn set_detectable_db_count(&self, count: usize) {
+        self.db_generation.fetch_add(1, Ordering::Release);
+        self.update_snapshot(|s| {
+            if s.detectable_db_count == count {
+                false
+            } else {
+                s.detectable_db_count = count;
+                true
+            }
+        });
+    }
+
     /// Returns identity and live pairing-window status for discovery and handshake.
     #[must_use]
     pub fn identity_and_pairing(&self) -> DaemonIdentity {
-        let (pairing_open, changed_snapshot) = {
-            let mut inner = self.inner.lock();
-            let before = inner.snapshot.pairing.clone();
-            Self::sync_pairing_fields(&mut inner);
-            let changed = (inner.snapshot.pairing != before).then(|| inner.snapshot.clone());
-            (inner.pairing.is_some(), changed)
-        };
-        if let Some(snapshot) = changed_snapshot {
-            self.publish(snapshot);
-        }
+        let mut pairing = self.pairing.lock();
+        self.tx
+            .send_if_modified(|snap| sync_pairing_fields(&mut pairing, &mut snap.pairing));
+        let pairing_open = pairing.is_some();
+        drop(pairing);
         DaemonIdentity {
             pc_id: self.pc_id.clone(),
             hostname: self.pc_hostname.clone(),
@@ -176,49 +202,42 @@ impl DaemonState {
     /// Preserves any warm `deck_game_name` and `presence` carried over across a reconnect while
     /// resetting `ipc_active_channels` to `0`.
     pub fn set_deck_connected(&self, deck_name: String) {
-        self.update_snapshot(|s| match s.deck_session {
-            Some(ref mut session) => {
-                session.deck_name = deck_name;
-                session.ipc_active_channels = 0;
-            }
-            None => {
+        self.update_snapshot(|s| {
+            if let Some(ref mut session) = s.deck_session {
+                let changed = session.deck_name != deck_name || session.ipc_active_channels != 0;
+                if changed {
+                    session.deck_name = deck_name;
+                    session.ipc_active_channels = 0;
+                }
+                changed
+            } else {
                 s.deck_session = Some(DeckSessionSnapshot {
                     deck_name,
                     deck_game_name: None,
                     presence: PcPresenceState::Idle,
                     ipc_active_channels: 0,
                 });
+                true
             }
         });
     }
 
     /// Clears the active Steam Deck session snapshot.
     pub fn clear_deck_session(&self) {
-        self.update_snapshot(|s| {
-            s.deck_session = None;
-        });
+        self.update_snapshot(|s| s.deck_session.take().is_some());
     }
 
-    /// Mutates the active [`DeckSessionSnapshot`] if connected, publishing only on change.
-    pub fn update_deck_session(&self, f: impl FnOnce(&mut DeckSessionSnapshot)) {
-        self.update_snapshot(|s| {
-            if let Some(ref mut session) = s.deck_session {
-                f(session);
-            }
-        });
+    /// Mutates the active [`DeckSessionSnapshot`] if connected, publishing only when `f` returns
+    /// `true`.
+    pub fn update_deck_session(&self, f: impl FnOnce(&mut DeckSessionSnapshot) -> bool) {
+        self.update_snapshot(|s| s.deck_session.as_mut().is_some_and(f));
     }
 
     /// Refreshes pairing countdown fields and notifies subscribers only when changed.
     pub fn refresh_pairing_countdown(&self) {
-        let maybe_snapshot = {
-            let mut inner = self.inner.lock();
-            let had_pairing = inner.pairing.is_some() || inner.snapshot.pairing.is_some();
-            Self::sync_pairing_fields(&mut inner);
-            had_pairing.then(|| inner.snapshot.clone())
-        };
-        if let Some(snapshot) = maybe_snapshot {
-            self.publish(snapshot);
-        }
+        let mut pairing = self.pairing.lock();
+        self.tx
+            .send_if_modified(|snap| sync_pairing_fields(&mut pairing, &mut snap.pairing));
     }
 
     /// Returns the currently configured shared auth token without locking.
@@ -230,91 +249,82 @@ impl DaemonState {
     /// Opens a time-bounded 6-digit pairing window and returns the generated PIN.
     pub fn open_pairing_window(&self, duration: Duration) -> String {
         let pin = auth::generate_pairing_pin();
-        let snapshot = {
-            let mut inner = self.inner.lock();
-            inner.pairing = Some(PairingWindow {
-                pin: pin.clone(),
-                expires_at: Instant::now() + duration,
-                failed_attempts: 0,
-            });
-            Self::sync_pairing_fields(&mut inner);
-            inner.snapshot.clone()
-        };
-        self.publish(snapshot);
+        let mut pairing = self.pairing.lock();
+        *pairing = Some(PairingWindow {
+            pin: pin.clone(),
+            expires_at: Instant::now() + duration,
+            failed_attempts: 0,
+        });
+        self.tx
+            .send_if_modified(|snap| sync_pairing_fields(&mut pairing, &mut snap.pairing));
         pin
     }
 
     /// Verifies a pairing PIN against the active window, enforcing rate limits.
     pub fn verify_pairing_pin(&self, candidate: &str) -> Result<String, &'static str> {
-        let (result, snapshot) = {
-            let mut inner = self.inner.lock();
-            let had_pairing = inner.snapshot.pairing.is_some();
-            Self::sync_pairing_fields(&mut inner);
-            let Some(ref mut window) = inner.pairing else {
-                let expired = had_pairing.then(|| inner.snapshot.clone());
-                drop(inner);
-                if let Some(snap) = expired {
-                    self.publish(snap);
-                }
-                return Err("pairing window is not open on the PC");
+        let mut pairing = self.pairing.lock();
+        let mut result = Err("pairing window is not open on the PC");
+        self.tx.send_if_modified(|snap| {
+            let mut changed = sync_pairing_fields(&mut pairing, &mut snap.pairing);
+            let Some(ref mut window) = *pairing else {
+                return changed;
             };
             if auth::verify_pin(&window.pin, candidate) {
-                inner.pairing = None;
-                Self::sync_pairing_fields(&mut inner);
-                (Ok(self.auth_token.clone()), inner.snapshot.clone())
+                *pairing = None;
+                result = Ok(self.auth_token.clone());
+                changed |= sync_pairing_fields(&mut pairing, &mut snap.pairing);
             } else {
                 window.failed_attempts += 1;
                 if window.failed_attempts >= MAX_PAIRING_ATTEMPTS {
-                    inner.pairing = None;
-                    Self::sync_pairing_fields(&mut inner);
-                    (
-                        Err("too many failed PIN attempts; pairing window closed"),
-                        inner.snapshot.clone(),
-                    )
+                    *pairing = None;
+                    result = Err("too many failed PIN attempts; pairing window closed");
+                    changed |= sync_pairing_fields(&mut pairing, &mut snap.pairing);
                 } else {
-                    (Err("invalid pairing PIN"), inner.snapshot.clone())
+                    result = Err("invalid pairing PIN");
                 }
             }
-        };
-        self.publish(snapshot);
+            changed
+        });
         result
     }
 
-    /// Applies a mutation to the status snapshot and notifies watchers only if it changed.
-    pub fn update_snapshot(&self, f: impl FnOnce(&mut StatusSnapshot)) {
-        let snapshot = {
-            let mut inner = self.inner.lock();
-            f(&mut inner.snapshot);
-            Self::sync_pairing_fields(&mut inner);
-            inner.snapshot.clone()
-        };
-        self.publish(snapshot);
-    }
-
-    fn publish(&self, snapshot: StatusSnapshot) {
-        self.tx.send_if_modified(|current| {
-            if *current == snapshot {
-                false
-            } else {
-                *current = snapshot;
-                true
-            }
+    /// Applies a mutation to the status snapshot and notifies watchers only when `f` or pairing
+    /// state changed.
+    pub fn update_snapshot(&self, f: impl FnOnce(&mut StatusSnapshot) -> bool) {
+        let mut pairing = self.pairing.lock();
+        self.tx.send_if_modified(|snap| {
+            let mutated = f(snap);
+            let pairing_changed = sync_pairing_fields(&mut pairing, &mut snap.pairing);
+            mutated || pairing_changed
         });
     }
+}
 
-    fn sync_pairing_fields(inner: &mut InnerState) {
-        if let Some(ref window) = inner.pairing {
-            if let Some(remaining) = window.expires_at.checked_duration_since(Instant::now()) {
-                inner.snapshot.pairing = Some(PairingStatus {
-                    pin: window.pin.clone(),
-                    secs_left: remaining.as_secs(),
-                });
-                return;
+fn sync_pairing_fields(
+    pairing: &mut Option<PairingWindow>,
+    snap_pairing: &mut Option<PairingStatus>,
+) -> bool {
+    if let Some(ref window) = *pairing {
+        if let Some(remaining) = window.expires_at.checked_duration_since(Instant::now()) {
+            let secs_left = remaining.as_secs();
+            if let Some(ref mut current) = *snap_pairing
+                && current.pin == window.pin
+            {
+                if current.secs_left == secs_left {
+                    return false;
+                }
+                current.secs_left = secs_left;
+                return true;
             }
-            inner.pairing = None;
+            *snap_pairing = Some(PairingStatus {
+                pin: window.pin.clone(),
+                secs_left,
+            });
+            return true;
         }
-        inner.snapshot.pairing = None;
+        *pairing = None;
     }
+    snap_pairing.take().is_some()
 }
 
 #[cfg(test)]
@@ -384,7 +394,12 @@ mod tests {
         let _ = rx.borrow_and_update();
 
         state.update_deck_session(|session| {
-            session.ipc_active_channels = 0;
+            if session.ipc_active_channels == 0 {
+                false
+            } else {
+                session.ipc_active_channels = 0;
+                true
+            }
         });
         assert!(!rx.has_changed().expect("watch open"));
 

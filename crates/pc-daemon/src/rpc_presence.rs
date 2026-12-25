@@ -282,6 +282,21 @@ impl RpcPresenceManager {
         }
     }
 
+    /// Returns whether a fallback RPC task is currently connecting or active.
+    #[must_use]
+    pub fn is_active_or_connecting(&self) -> bool {
+        matches!(
+            self.state,
+            RpcState::Active(ref task) | RpcState::Connecting(ref task) if !task.task.is_finished()
+        )
+    }
+
+    /// Returns whether fallback RPC is currently paused for an open SDK IPC channel.
+    #[must_use]
+    pub const fn is_paused(&self) -> bool {
+        matches!(self.state, RpcState::Paused { .. })
+    }
+
     /// Stops any active or connecting fallback RPC task and forgets the start timestamp.
     pub async fn stop(&mut self) {
         if let RpcState::Connecting(task) | RpcState::Active(task) =

@@ -91,10 +91,13 @@ struct ActiveConnection {
 }
 
 impl ActiveConnection {
-    fn from_authenticated(session: AuthenticatedSession, parent: &CancellationToken) -> Self {
+    fn from_authenticated(
+        frame_reader: FrameReader<OwnedReadHalf>,
+        mut writer: OwnedWriteHalf,
+        parent: &CancellationToken,
+    ) -> Self {
         let cancel = parent.child_token();
         let (out_tx, mut out_rx) = mpsc::channel::<Frame>(256);
-        let mut writer = session.writer;
         let writer_cancel = cancel.clone();
         let writer_task = tokio::spawn(async move {
             loop {
@@ -111,7 +114,7 @@ impl ActiveConnection {
         });
         let (ipc_closed_tx, ipc_closed_rx) = mpsc::channel(MAX_IPC_CHANNELS);
         Self {
-            frame_reader: session.frame_reader,
+            frame_reader,
             out_tx,
             ipc_channels: HashMap::new(),
             ipc_closed_tx,
@@ -297,6 +300,7 @@ struct SessionState {
     rpc_presence: RpcPresenceManager,
     active_conn: Option<ActiveConnection>,
     active_game: Option<GameInfo>,
+    last_resolved_db_gen: u64,
     last_heartbeat: Option<Instant>,
     last_pushed_status: Option<PcStatusSnapshot>,
 }
@@ -313,6 +317,7 @@ impl SessionState {
             rpc_presence,
             active_conn: None,
             active_game: None,
+            last_resolved_db_gen: 0,
             last_heartbeat: None,
             last_pushed_status: None,
         }
@@ -324,11 +329,14 @@ impl SessionState {
             prev.shutdown();
         }
         info!(peer = %session.peer, device = %session.device_name, "Steam Deck authenticated");
-        let device_name = session.device_name.clone();
-        self.active_conn = Some(ActiveConnection::from_authenticated(session, shutdown));
+        self.active_conn = Some(ActiveConnection::from_authenticated(
+            session.frame_reader,
+            session.writer,
+            shutdown,
+        ));
         self.last_heartbeat = self.active_game.is_some().then(Instant::now);
         self.last_pushed_status = None;
-        self.ctx.state.set_deck_connected(device_name);
+        self.ctx.state.set_deck_connected(session.device_name);
         self.push_status_if_changed(true);
     }
 
@@ -347,14 +355,33 @@ impl SessionState {
         self.rpc_presence.stop().await;
         self.active_game = None;
         self.ctx.state.update_deck_session(|s| {
-            s.deck_game_name = None;
-            s.presence = PcPresenceState::Idle;
+            let game_changed = s.deck_game_name.take().is_some();
+            let presence_changed = s.presence != PcPresenceState::Idle;
+            if presence_changed {
+                s.presence = PcPresenceState::Idle;
+            }
+            game_changed || presence_changed
         });
         self.push_status_if_changed(false);
     }
 
-    async fn apply_active_game(&mut self, game: &GameInfo) {
-        self.active_game = Some(game.clone());
+    fn is_heartbeat_unchanged(&mut self, game: &GameInfo) -> bool {
+        if self.active_game.as_ref() != Some(game)
+            || self.last_resolved_db_gen != self.ctx.state.db_generation()
+        {
+            return false;
+        }
+        let has_sdk_ipc = self
+            .active_conn
+            .as_ref()
+            .is_some_and(|c| !c.ipc_channels.is_empty());
+        self.stub_manager.is_active_alive()
+            || self.rpc_presence.is_active_or_connecting()
+            || (has_sdk_ipc && self.rpc_presence.is_paused())
+    }
+
+    async fn apply_active_game(&mut self, game: GameInfo) {
+        self.last_resolved_db_gen = self.ctx.state.db_generation();
         let has_sdk_ipc = self
             .active_conn
             .as_ref()
@@ -362,7 +389,7 @@ impl SessionState {
 
         let matched = {
             let db = self.ctx.db.read();
-            db.resolve_game(game, OsKind::current(), &self.ctx.custom_mappings)
+            db.resolve_game(&game, OsKind::current(), &self.ctx.custom_mappings)
         };
 
         let next_presence = if let Some(matched_game) = matched {
@@ -371,7 +398,7 @@ impl SessionState {
                     self.rpc_presence.stop().await;
                     match self
                         .stub_manager
-                        .start_stub(&matched_game.name, &target, game)
+                        .start_stub(&matched_game.name, &target, &game)
                         .await
                     {
                         Ok(path) => Some(PcPresenceState::Stub {
@@ -421,13 +448,21 @@ impl SessionState {
             Some(PcPresenceState::Unmatched)
         };
 
-        let game_name = game.name.clone();
         self.ctx.state.update_deck_session(|s| {
-            s.deck_game_name = Some(game_name);
-            if let Some(presence) = next_presence {
-                s.presence = presence;
+            let mut changed = false;
+            if s.deck_game_name.as_deref() != Some(game.name.as_str()) {
+                s.deck_game_name = Some(game.name.clone());
+                changed = true;
             }
+            if let Some(presence) = next_presence
+                && s.presence != presence
+            {
+                s.presence = presence;
+                changed = true;
+            }
+            changed
         });
+        self.active_game = Some(game);
         self.push_status_if_changed(false);
     }
 
@@ -487,7 +522,12 @@ impl SessionState {
         };
 
         self.ctx.state.update_deck_session(|s| {
-            s.presence = presence;
+            if s.presence == presence {
+                false
+            } else {
+                s.presence = presence;
+                true
+            }
         });
         self.push_status_if_changed(false);
     }
@@ -501,14 +541,19 @@ impl SessionState {
             if removed {
                 let count = u32::try_from(conn.ipc_channels.len()).unwrap_or(u32::MAX);
                 self.ctx.state.update_deck_session(|s| {
-                    s.ipc_active_channels = count;
+                    if s.ipc_active_channels == count {
+                        false
+                    } else {
+                        s.ipc_active_channels = count;
+                        true
+                    }
                 });
             }
             removed && conn.ipc_channels.is_empty()
         };
 
-        if now_empty_and_removed && let Some(game) = self.active_game.clone() {
-            self.apply_active_game(&game).await;
+        if now_empty_and_removed && let Some(game) = self.active_game.take() {
+            self.apply_active_game(game).await;
         } else {
             self.push_status_if_changed(false);
         }
@@ -529,9 +574,15 @@ impl SessionState {
 
     async fn handle_control_message(&mut self, msg: ClientMessage) {
         match msg {
-            ClientMessage::GameStarted(game) | ClientMessage::GameHeartbeat(game) => {
+            ClientMessage::GameStarted(game) => {
                 self.last_heartbeat = Some(Instant::now());
-                self.apply_active_game(&game).await;
+                self.apply_active_game(game).await;
+            }
+            ClientMessage::GameHeartbeat(game) => {
+                self.last_heartbeat = Some(Instant::now());
+                if !self.is_heartbeat_unchanged(&game) {
+                    self.apply_active_game(game).await;
+                }
             }
             ClientMessage::GameStopped => {
                 self.last_heartbeat = None;
@@ -606,6 +657,7 @@ impl SessionState {
         };
         self.rpc_presence.pause_for_sdk_ipc().await;
         self.ctx.state.update_deck_session(|s| {
+            let mut changed = false;
             if let PcPresenceState::RpcFallback {
                 game_name,
                 discord_app_id,
@@ -615,8 +667,13 @@ impl SessionState {
                     game_name,
                     discord_app_id,
                 };
+                changed = true;
             }
-            s.ipc_active_channels = count;
+            if s.ipc_active_channels != count {
+                s.ipc_active_channels = count;
+                changed = true;
+            }
+            changed
         });
         self.push_status_if_changed(false);
     }
@@ -652,14 +709,16 @@ impl SessionState {
         let Some(ref conn) = self.active_conn else {
             return;
         };
-        let status = self.ctx.state.snapshot().to_pc_status();
+        let status = self.ctx.state.pc_status();
         if !force && self.last_pushed_status.as_ref() == Some(&status) {
             return;
         }
-        if let Ok(frame) = Frame::server_message(&ServerMessage::PcStatus(status.clone()))
+        let msg = ServerMessage::PcStatus(status);
+        if let Ok(frame) = Frame::server_message(&msg)
             && conn.out_tx.try_send(frame).is_ok()
+            && let ServerMessage::PcStatus(sent_status) = msg
         {
-            self.last_pushed_status = Some(status);
+            self.last_pushed_status = Some(sent_status);
         }
     }
 }

@@ -101,7 +101,7 @@ async fn init_daemon_state(
 }
 
 fn spawn_background_services(
-    config: &PcConfig,
+    discovery_port: Option<u16>,
     tcp_addr: SocketAddr,
     runtime_dir: &Path,
     server_ctx: Arc<ServerContext>,
@@ -109,10 +109,9 @@ fn spawn_background_services(
     ctrl_tx: mpsc::Sender<ControlAction>,
     shutdown: &CancellationToken,
 ) -> BackgroundServices {
-    let discovery = config.enable_discovery.then(|| {
+    let discovery = discovery_port.map(|port| {
         let st = Arc::clone(&server_ctx.state);
         let tok = shutdown.child_token();
-        let port = config.discovery_port;
         tokio::spawn(async move {
             if let Err(err) = run_discovery_responder(port, st, tok).await {
                 warn!(error = %err, "UDP discovery responder exited");
@@ -161,7 +160,14 @@ async fn toggle_autostart(state: &DaemonState) {
 
     match outcome {
         Ok((current, Ok(()))) => {
-            state.update_snapshot(|s| s.autostart_enabled = !current);
+            state.update_snapshot(|s| {
+                if s.autostart_enabled == current {
+                    s.autostart_enabled = !current;
+                    true
+                } else {
+                    false
+                }
+            });
         }
         Ok((_current, Err(err))) => {
             warn!(error = %err, "failed toggling auto-start from tray");
@@ -268,27 +274,32 @@ pub async fn run_daemon(
         .bind_addr
         .parse()
         .with_context(|| format!("invalid bind_addr `{}`", config.bind_addr))?;
-    let tcp_addr = SocketAddr::new(bind_ip, config.tcp_port);
+    let tcp_port = config.tcp_port;
+    let discovery_port = config.discovery_port;
+    let enable_discovery = config.enable_discovery;
+    let enable_tray = config.enable_tray;
+    let tcp_addr = SocketAddr::new(bind_ip, tcp_port);
 
     let stub_manager = StubManager::new(
         data_dir.join("stubs"),
-        config.stub_mode.clone(),
-        config.stub_binary_override.clone(),
+        config.stub_mode,
+        config.stub_binary_override,
     );
     let server_ctx = Arc::new(ServerContext {
         state: Arc::clone(&state),
         db: Arc::clone(&db),
-        custom_mappings: config.custom_mappings.clone(),
-        discord_ipc_override: config.discord_ipc_override.clone(),
+        custom_mappings: config.custom_mappings,
+        discord_ipc_override: config.discord_ipc_override,
         heartbeat_timeout: Duration::from_secs(config.heartbeat_timeout_secs),
-        cache_dir: data_dir.clone(),
+        cache_dir: data_dir,
     });
+    let cache_dir_ctx = Arc::clone(&server_ctx);
 
     let shutdown = CancellationToken::new();
     let (tray_tx, mut tray_rx) = mpsc::channel::<TrayAction>(16);
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlAction>(16);
 
-    if config.enable_tray
+    if enable_tray
         && !no_tray
         && let Err(err) = cfg_select! {
             target_os = "linux" => {
@@ -307,7 +318,7 @@ pub async fn run_daemon(
     }
 
     let services = spawn_background_services(
-        &config,
+        enable_discovery.then_some(discovery_port),
         tcp_addr,
         runtime_dir,
         server_ctx,
@@ -319,12 +330,19 @@ pub async fn run_daemon(
     info!(
         hostname = %hostname,
         config = %config_path.display(),
-        tcp_port = config.tcp_port,
-        discovery_port = config.discovery_port,
+        tcp_port,
+        discovery_port,
         "deck-discord-pc started"
     );
 
-    run_event_loop(&data_dir, &db, &state, &mut tray_rx, &mut ctrl_rx).await;
+    run_event_loop(
+        &cache_dir_ctx.cache_dir,
+        &db,
+        &state,
+        &mut tray_rx,
+        &mut ctrl_rx,
+    )
+    .await;
 
     shutdown.cancel();
     services.join_all().await;

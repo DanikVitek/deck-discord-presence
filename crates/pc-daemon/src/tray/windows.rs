@@ -142,7 +142,7 @@ pub async fn spawn(
                 }
 
                 if rx.has_changed().unwrap_or(false) {
-                    let snap = rx.borrow_and_update().clone();
+                    let snap = rx.borrow_and_update();
                     win32_tray.status_item.set_text(format_status_line(&snap));
                     win32_tray.detail_item.set_text(format_detail_line(&snap));
                     win32_tray.pair_item.set_text(format_pairing_label(&snap));

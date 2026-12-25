@@ -8,6 +8,7 @@ use core::sync::atomic::{
     AtomicU32,
     Ordering,
 };
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -228,7 +229,7 @@ impl SniItem {
 
     #[zbus(property)]
     fn icon_pixmap(&self) -> Vec<Pixmap> {
-        let snap = self.state.snapshot();
+        let snap = self.state.borrow_snapshot();
         let size = i32::from(ICON_SIZE);
         vec![(size, size, argb_icon(icon_kind_for(&snap)))]
     }
@@ -260,11 +261,11 @@ impl SniItem {
 
     #[zbus(property)]
     fn tool_tip(&self) -> ToolTipTuple {
-        let snap = self.state.snapshot();
+        let snap = self.state.borrow_snapshot();
         (
             String::new(),
             Vec::new(),
-            format_status_line(&snap),
+            format_status_line(&snap).into_owned(),
             format_detail_line(&snap),
         )
     }
@@ -304,7 +305,7 @@ impl DbusMenu {
     ) -> zbus::fdo::Result<(u32, MenuItemLayout)> {
         let parent = MenuItemId::try_from(parent_id)
             .map_err(|()| FdoError::InvalidArgs("parentId not found".to_owned()))?;
-        let snap = self.state.snapshot();
+        let snap = self.state.borrow_snapshot();
         let revision = self.revision.load(Ordering::Relaxed);
         let include_children = recursion_depth != 0;
         let layout = build_layout(&snap, parent, include_children, &property_names)
@@ -317,7 +318,7 @@ impl DbusMenu {
         ids: Vec<i32>,
         property_names: Vec<String>,
     ) -> Vec<(i32, PropsMap)> {
-        let snap = self.state.snapshot();
+        let snap = self.state.borrow_snapshot();
         if ids.is_empty() {
             return MenuItemId::MENU_ITEMS
                 .into_iter()
@@ -340,9 +341,8 @@ impl DbusMenu {
     fn get_property(&self, id: i32, name: &str) -> zbus::fdo::Result<OwnedVariant> {
         let item = MenuItemId::try_from(id)
             .map_err(|()| FdoError::InvalidArgs("id not found".to_owned()))?;
-        let snap = self.state.snapshot();
-        let filter = [name.to_owned()];
-        build_menu_properties(&snap, item, &filter)
+        let snap = self.state.borrow_snapshot();
+        build_menu_properties(&snap, item, &[name])
             .remove(name)
             .ok_or_else(|| FdoError::InvalidArgs("property not found".to_owned()))
     }
@@ -459,11 +459,11 @@ fn dispatch_menu_click(item: MenuItemId, actions_tx: &mpsc::Sender<TrayAction>) 
     }
 }
 
-fn build_layout(
+fn build_layout<S: AsRef<str>>(
     snap: &StatusSnapshot,
     parent: MenuItemId,
     include_children: bool,
-    property_names: &[String],
+    property_names: &[S],
 ) -> Option<MenuItemLayout> {
     let properties = build_menu_properties(snap, parent, property_names);
     let mut children = Vec::new();
@@ -485,63 +485,93 @@ fn build_layout(
     })
 }
 
-fn build_menu_properties(
+fn build_menu_properties<S: AsRef<str>>(
     snap: &StatusSnapshot,
     item: MenuItemId,
-    property_names: &[String],
+    property_names: &[S],
 ) -> PropsMap {
+    let wants = |name: &str| {
+        property_names.is_empty() || property_names.iter().any(|prop| prop.as_ref() == name)
+    };
     let mut props = PropsMap::new();
     match item {
         MenuItemId::Root => {
-            props.insert(
-                "children-display".to_owned(),
-                OwnedVariant::from(Str::from("submenu")),
-            );
+            if wants("children-display") {
+                props.insert(
+                    "children-display".to_owned(),
+                    OwnedVariant::from(Str::from_static("submenu")),
+                );
+            }
         }
         MenuItemId::Status => {
-            insert_label(&mut props, format_status_line(snap));
-            props.insert("enabled".to_owned(), OwnedVariant::from(false));
+            if wants("label") {
+                insert_label(&mut props, cow_to_zbus_str(format_status_line(snap)));
+            }
+            if wants("enabled") {
+                props.insert("enabled".to_owned(), OwnedVariant::from(false));
+            }
         }
         MenuItemId::Detail => {
-            insert_label(&mut props, format_detail_line(snap));
-            props.insert("enabled".to_owned(), OwnedVariant::from(false));
+            if wants("label") {
+                insert_label(&mut props, Str::from(format_detail_line(snap)));
+            }
+            if wants("enabled") {
+                props.insert("enabled".to_owned(), OwnedVariant::from(false));
+            }
         }
         MenuItemId::SeparatorTop | MenuItemId::SeparatorBottom => {
-            props.insert(
-                "type".to_owned(),
-                OwnedVariant::from(Str::from("separator")),
-            );
+            if wants("type") {
+                props.insert(
+                    "type".to_owned(),
+                    OwnedVariant::from(Str::from_static("separator")),
+                );
+            }
         }
         MenuItemId::Pairing => {
-            insert_label(&mut props, format_pairing_label(snap));
+            if wants("label") {
+                insert_label(&mut props, cow_to_zbus_str(format_pairing_label(snap)));
+            }
         }
         MenuItemId::RefreshDb => {
-            insert_label(&mut props, "Refresh Discord Games DB".to_owned());
+            if wants("label") {
+                insert_label(&mut props, Str::from_static("Refresh Discord Games DB"));
+            }
         }
         MenuItemId::Autostart => {
-            insert_label(&mut props, "Auto-Start on Login".to_owned());
-            props.insert(
-                "toggle-type".to_owned(),
-                OwnedVariant::from(Str::from("checkmark")),
-            );
-            props.insert(
-                "toggle-state".to_owned(),
-                OwnedVariant::from(i32::from(snap.autostart_enabled)),
-            );
+            if wants("label") {
+                insert_label(&mut props, Str::from_static("Auto-Start on Login"));
+            }
+            if wants("toggle-type") {
+                props.insert(
+                    "toggle-type".to_owned(),
+                    OwnedVariant::from(Str::from_static("checkmark")),
+                );
+            }
+            if wants("toggle-state") {
+                props.insert(
+                    "toggle-state".to_owned(),
+                    OwnedVariant::from(i32::from(snap.autostart_enabled)),
+                );
+            }
         }
         MenuItemId::Quit => {
-            insert_label(&mut props, "Quit".to_owned());
+            if wants("label") {
+                insert_label(&mut props, Str::from_static("Quit"));
+            }
         }
-    }
-
-    if !property_names.is_empty() {
-        props.retain(|k, _| property_names.iter().any(|name| name == k));
     }
     props
 }
 
-fn insert_label(props: &mut PropsMap, label: String) {
-    props.insert("label".to_owned(), OwnedVariant::from(Str::from(label)));
+fn cow_to_zbus_str(cow: Cow<'static, str>) -> Str<'static> {
+    match cow {
+        Cow::Borrowed(s) => Str::from_static(s),
+        Cow::Owned(s) => Str::from(s),
+    }
+}
+
+fn insert_label(props: &mut PropsMap, label: Str<'static>) {
+    props.insert("label".to_owned(), OwnedVariant::from(label));
 }
 
 async fn register_with_watcher(conn: &Connection, bus_name: &str) {
@@ -659,6 +689,8 @@ mod tests {
 
     use super::*;
 
+    const NO_FILTER: &[&str] = &[];
+
     #[test]
     fn menu_item_id_try_from_round_trips_and_rejects_unknown() {
         for item in MenuItemId::ALL {
@@ -692,14 +724,13 @@ mod tests {
             ..StatusSnapshot::default()
         };
 
-        let root_props = build_menu_properties(&snap, MenuItemId::Root, &[]);
+        let root_props = build_menu_properties(&snap, MenuItemId::Root, NO_FILTER);
         assert!(root_props.contains_key("children-display"));
 
-        let pair_props = build_menu_properties(&snap, MenuItemId::Pairing, &[]);
+        let pair_props = build_menu_properties(&snap, MenuItemId::Pairing, NO_FILTER);
         assert!(pair_props.contains_key("label"));
 
-        let auto_props =
-            build_menu_properties(&snap, MenuItemId::Autostart, &["toggle-state".to_owned()]);
+        let auto_props = build_menu_properties(&snap, MenuItemId::Autostart, &["toggle-state"]);
         assert_eq!(auto_props.len(), 1);
         assert!(auto_props.contains_key("toggle-state"));
     }
@@ -726,7 +757,7 @@ mod tests {
     #[test]
     fn serializes_dbusmenu_layout_wire_format() {
         let snap = StatusSnapshot::default();
-        let layout = build_layout(&snap, MenuItemId::Root, true, &[]).expect("root layout");
+        let layout = build_layout(&snap, MenuItemId::Root, true, NO_FILTER).expect("root layout");
         assert_eq!(layout.children.len(), MenuItemId::MENU_ITEMS.len());
         let encoded = to_bytes(Context::new(LE, 0), &(1_u32, layout)).expect("encode layout");
         assert!(!encoded.is_empty());

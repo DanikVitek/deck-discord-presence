@@ -52,6 +52,13 @@ struct AuthenticatedControlCommand {
     command: ControlCommand,
 }
 
+#[cfg(windows)]
+#[derive(Serialize)]
+struct AuthenticatedControlCommandRef<'a> {
+    secret: &'a str,
+    command: &'a ControlCommand,
+}
+
 /// Local CLI → running daemon control commands.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -126,9 +133,9 @@ pub async fn send_command(runtime_dir: &Path, cmd: &ControlCommand) -> Result<Co
             let stream = tokio::net::TcpStream::connect(("127.0.0.1", info.port))
                 .await
                 .context("failed connecting to running deck-discord-pc control port")?;
-            let wrapped = AuthenticatedControlCommand {
-                secret: info.secret,
-                command: cmd.clone(),
+            let wrapped = AuthenticatedControlCommandRef {
+                secret: &info.secret,
+                command: cmd,
             };
             exchange_json_line(stream, &wrapped).await
         }

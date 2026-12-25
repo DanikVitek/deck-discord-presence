@@ -125,6 +125,13 @@ impl StubManager {
         }
     }
 
+    /// Returns whether an active stub child process is currently alive.
+    pub fn is_active_alive(&mut self) -> bool {
+        self.active
+            .as_mut()
+            .is_some_and(|active| matches!(active.child.try_wait(), Ok(None)))
+    }
+
     /// Returns whether a stub child process is currently alive.
     #[cfg(test)]
     pub async fn is_running(&mut self) -> bool {

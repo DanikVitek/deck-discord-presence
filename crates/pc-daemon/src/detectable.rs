@@ -304,7 +304,7 @@ impl DetectableDb {
         let count = new_db.len();
         let old_db = core::mem::replace(&mut *db.write(), new_db);
         let _ = tokio::task::spawn_blocking(move || drop(old_db)).await;
-        state.update_snapshot(|s| s.detectable_db_count = count);
+        state.set_detectable_db_count(count);
         Ok(count)
     }
 
