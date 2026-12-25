@@ -11,6 +11,7 @@ use deck_discord_deck::ipc_listener::{
     run_ipc_listeners,
 };
 use deck_discord_deck::lan_client::{
+    LanOutbound,
     pair_with_pc,
     run_connection_loop,
 };
@@ -154,7 +155,8 @@ async fn end_to_end_pairing_stub_and_ipc_relay() {
     };
     let deck_state = DeckState::new(&deck_cfg, String::new(), false);
     let registry = IpcRegistry::new();
-    let (to_lan_tx, to_lan_rx) = mpsc::channel::<Frame>(64);
+    let (control_tx, control_rx) = mpsc::channel::<ClientMessage>(32);
+    let (ipc_tx, ipc_rx) = mpsc::channel::<Frame>(64);
 
     let deck_sock = tmp.path().join("deck-discord-ipc-0");
     let (_lan_tx, lan_rx) = tokio::sync::watch::channel(deck_cfg.lan_desired_state());
@@ -162,14 +164,14 @@ async fn end_to_end_pairing_stub_and_ipc_relay() {
         lan_rx,
         Arc::clone(&deck_state),
         Arc::clone(&registry),
-        to_lan_rx,
+        LanOutbound { control_rx, ipc_rx },
         shutdown.child_token(),
     ));
     let ipc_task = tokio::spawn(run_ipc_listeners(
         Arc::<Path>::from(deck_sock.as_path()),
         0,
         Arc::clone(&registry),
-        to_lan_tx.clone(),
+        ipc_tx,
         Arc::clone(&deck_state),
         shutdown.child_token(),
     ));
@@ -198,8 +200,8 @@ async fn end_to_end_pairing_stub_and_ipc_relay() {
         is_non_steam: false,
         launch_args: vec![],
     };
-    to_lan_tx
-        .send(Frame::client_message(&ClientMessage::GameStarted(game)).expect("encode start"))
+    control_tx
+        .send(ClientMessage::GameStarted(game))
         .await
         .expect("send start");
 
@@ -251,8 +253,8 @@ async fn end_to_end_pairing_stub_and_ipc_relay() {
     assert_eq!(&reply[..n], b"ACK:SET_ACTIVITY:424242");
 
     // 8. Test stub relay stop & clean teardown.
-    to_lan_tx
-        .send(Frame::client_message(&ClientMessage::GameStopped).expect("encode stop"))
+    control_tx
+        .send(ClientMessage::GameStopped)
         .await
         .expect("send stop");
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -411,13 +413,14 @@ async fn end_to_end_rpc_fallback_for_empty_executables() {
     };
     let deck_state = DeckState::new(&deck_cfg, String::new(), false);
     let registry = IpcRegistry::new();
-    let (to_lan_tx, to_lan_rx) = mpsc::channel::<Frame>(64);
+    let (control_tx, control_rx) = mpsc::channel::<ClientMessage>(32);
+    let (_ipc_tx, ipc_rx) = mpsc::channel::<Frame>(64);
     let (_lan_tx, lan_rx) = tokio::sync::watch::channel(deck_cfg.lan_desired_state());
     let lan_task = tokio::spawn(run_connection_loop(
         lan_rx,
         Arc::clone(&deck_state),
         registry,
-        to_lan_rx,
+        LanOutbound { control_rx, ipc_rx },
         shutdown.child_token(),
     ));
 
@@ -443,8 +446,8 @@ async fn end_to_end_rpc_fallback_for_empty_executables() {
         is_non_steam: false,
         launch_args: vec![],
     };
-    to_lan_tx
-        .send(Frame::client_message(&ClientMessage::GameStarted(game)).expect("encode start"))
+    control_tx
+        .send(ClientMessage::GameStarted(game))
         .await
         .expect("send start");
 
@@ -468,8 +471,8 @@ async fn end_to_end_rpc_fallback_for_empty_executables() {
     assert!(!status.presence.is_stub());
     assert_eq!(status.presence.matched_game_name(), Some("Esoteric Ebb"));
 
-    to_lan_tx
-        .send(Frame::client_message(&ClientMessage::GameStopped).expect("encode stop"))
+    control_tx
+        .send(ClientMessage::GameStopped)
         .await
         .expect("send stop");
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -592,13 +595,14 @@ async fn lan_connection_loop_transitions_across_desired_states() {
         ..DeckConfig::default()
     };
     let deck_state = DeckState::new(&deck_cfg, String::new(), false);
-    let (to_lan_tx, to_lan_rx) = mpsc::channel::<Frame>(16);
+    let (control_tx, control_rx) = mpsc::channel::<ClientMessage>(16);
+    let (_ipc_tx, ipc_rx) = mpsc::channel::<Frame>(16);
     let (lan_tx, lan_rx) = tokio::sync::watch::channel(deck_cfg.lan_desired_state());
     let lan_task = tokio::spawn(run_connection_loop(
         lan_rx,
         Arc::clone(&deck_state),
         IpcRegistry::new(),
-        to_lan_rx,
+        LanOutbound { control_rx, ipc_rx },
         shutdown.child_token(),
     ));
 
@@ -632,8 +636,10 @@ async fn lan_connection_loop_transitions_across_desired_states() {
         is_non_steam: false,
         launch_args: vec![],
     };
-    let start = Frame::client_message(&ClientMessage::GameStarted(game)).expect("encode start");
-    to_lan_tx.send(start).await.expect("send start");
+    control_tx
+        .send(ClientMessage::GameStarted(game))
+        .await
+        .expect("send start");
     wait_for_watch(
         &mut deck_rx,
         |s| s.pc_status.as_ref().is_some_and(|st| st.presence.is_stub()),

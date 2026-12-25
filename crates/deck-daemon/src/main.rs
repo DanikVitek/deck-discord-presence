@@ -22,6 +22,7 @@ use deck_discord_deck::ipc_listener::{
     run_ipc_listeners,
 };
 use deck_discord_deck::lan_client::{
+    LanOutbound,
     discover_pcs,
     pair_with_pc,
     run_connection_loop,
@@ -154,14 +155,15 @@ async fn main() -> Result<()> {
     let (config_tx, config_rx) = watch::channel(Arc::new(config.clone()));
     let (lan_desired_tx, lan_desired_rx) = watch::channel(config.lan_desired_state());
 
-    // Outbound channel carrying control and IPC frames to the active LAN session.
-    let (to_lan_tx, to_lan_rx) = mpsc::channel::<Frame>(256);
+    // Separate outbound channels for control messages and bulk SDK IPC frames.
+    let (control_tx, control_rx) = mpsc::channel::<ClientMessage>(64);
+    let (ipc_tx, ipc_rx) = mpsc::channel::<Frame>(256);
 
     let lan_task = tokio::spawn(run_connection_loop(
         lan_desired_rx,
         Arc::clone(&state),
         Arc::clone(&registry),
-        to_lan_rx,
+        LanOutbound { control_rx, ipc_rx },
         shutdown.child_token(),
     ));
 
@@ -173,7 +175,8 @@ async fn main() -> Result<()> {
         state,
         registry,
         unix_socket_path,
-        to_lan_tx,
+        control_tx,
+        ipc_tx,
         bridge_mgr,
         launch_option: launch_option_arc,
         ipc_worker: None,
@@ -188,7 +191,7 @@ async fn main() -> Result<()> {
         game_events_rx,
         config_rx,
         Arc::clone(&runtime.state),
-        runtime.to_lan_tx.clone(),
+        runtime.control_tx.clone(),
         Arc::clone(&runtime.bridge_mgr),
         runtime.shutdown.child_token(),
     ));
@@ -299,7 +302,8 @@ struct DaemonRuntime {
     state: Arc<DeckState>,
     registry: Arc<IpcRegistry>,
     unix_socket_path: Arc<Path>,
-    to_lan_tx: mpsc::Sender<Frame>,
+    control_tx: mpsc::Sender<ClientMessage>,
+    ipc_tx: mpsc::Sender<Frame>,
     bridge_mgr: Arc<tokio::sync::Mutex<ProtonBridgeManager>>,
     launch_option: Arc<str>,
     ipc_worker: Option<IpcWorker>,
@@ -326,7 +330,7 @@ impl DaemonRuntime {
             let cancel = self.shutdown.child_token();
             let unix_socket_path = Arc::clone(&self.unix_socket_path);
             let registry = Arc::clone(&self.registry);
-            let to_lan_tx = self.to_lan_tx.clone();
+            let to_lan_tx = self.ipc_tx.clone();
             let state = Arc::clone(&self.state);
             let task_cancel = cancel.clone();
             let task = tokio::spawn(async move {
@@ -402,9 +406,7 @@ impl DaemonRuntime {
             "unpair_pc" => self.rpc_unpair_pc(req.id).await,
             "update_config" => self.rpc_update_config(req.id, req.params).await,
             "refresh_pc_db" => {
-                if let Ok(frame) = Frame::client_message(&ClientMessage::RefreshDetectableDb) {
-                    let _ = self.to_lan_tx.send(frame).await;
-                }
+                let _ = self.control_tx.try_send(ClientMessage::RefreshDetectableDb);
                 RpcOutbound::ok(req.id, json!({ "requested": true }))
             }
             "get_launch_option_cmd" => {
@@ -519,7 +521,7 @@ async fn run_game_event_loop(
     mut events_rx: mpsc::Receiver<GameEvent>,
     mut config_rx: watch::Receiver<Arc<DeckConfig>>,
     state: Arc<DeckState>,
-    to_lan_tx: mpsc::Sender<Frame>,
+    control_tx: mpsc::Sender<ClientMessage>,
     bridge_mgr: Arc<tokio::sync::Mutex<ProtonBridgeManager>>,
     shutdown: CancellationToken,
 ) {
@@ -559,12 +561,10 @@ async fn run_game_event_loop(
                         state.update(|s| {
                             s.active_game = Some(active_game);
                         });
-                        if cfg.enabled
-                            && cfg.stub_relay_enabled
-                            && let Ok(frame) =
-                                Frame::client_message(&ClientMessage::GameStarted(proc_info.game))
-                        {
-                            let _ = to_lan_tx.send(frame).await;
+                        if cfg.enabled && cfg.stub_relay_enabled {
+                            let _ = control_tx
+                                .send(ClientMessage::GameStarted(proc_info.game))
+                                .await;
                         }
                     }
                     GameEvent::Heartbeat(proc_info) => {
@@ -577,12 +577,9 @@ async fn run_game_event_loop(
                         } else {
                             bridge_mgr.lock().await.stop().await;
                         }
-                        if cfg.enabled
-                            && cfg.stub_relay_enabled
-                            && let Ok(frame) =
-                                Frame::client_message(&ClientMessage::GameHeartbeat(proc_info.game))
-                        {
-                            let _ = to_lan_tx.send(frame).await;
+                        if cfg.enabled && cfg.stub_relay_enabled {
+                            let _ = control_tx
+                                .try_send(ClientMessage::GameHeartbeat(proc_info.game));
                         }
                     }
                     GameEvent::Stopped => {
@@ -591,11 +588,8 @@ async fn run_game_event_loop(
                         state.update(|s| {
                             s.active_game = None;
                         });
-                        if cfg.enabled
-                            && cfg.stub_relay_enabled
-                            && let Ok(frame) = Frame::client_message(&ClientMessage::GameStopped)
-                        {
-                            let _ = to_lan_tx.send(frame).await;
+                        if cfg.enabled && cfg.stub_relay_enabled {
+                            let _ = control_tx.send(ClientMessage::GameStopped).await;
                         }
                     }
                 }

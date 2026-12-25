@@ -29,12 +29,21 @@ pub enum ConnectionState {
     Connected,
 }
 
+/// Live identity reported by the currently connected PC daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectedPeer {
+    pub hostname: String,
+    pub os: OsKind,
+}
+
 /// Complete live state snapshot pushed to the Decky 4.0 frontend via NDJSON events.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeckStateSnapshot {
     pub connection_state: ConnectionState,
     pub last_error: Option<String>,
     pub config: ConfigView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected_peer: Option<ConnectedPeer>,
     pub active_game: Option<GameInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pc_status: Option<PcStatusSnapshot>,
@@ -134,14 +143,27 @@ impl DeckState {
         self.tx.borrow().active_game.clone()
     }
 
+    /// Returns the currently active game if stub relay forwarding is enabled.
+    #[must_use]
+    pub fn active_game_for_relay(&self) -> Option<GameInfo> {
+        let snap = self.tx.borrow();
+        (snap.config.enabled && snap.config.stub_relay_enabled)
+            .then(|| snap.active_game.clone())
+            .flatten()
+    }
+
     /// Serializes the current state snapshot to JSON without cloning it first.
     pub fn to_json_value(&self) -> serde_json::Result<serde_json::Value> {
         serde_json::to_value(&*self.tx.borrow())
     }
 
-    /// Mutates state and broadcasts the updated snapshot to subscribers.
+    /// Mutates state and broadcasts the updated snapshot only when it actually changed.
     pub fn update(&self, f: impl FnOnce(&mut DeckStateSnapshot)) {
-        self.tx.send_modify(f);
+        self.tx.send_if_modified(|s| {
+            let before = s.clone();
+            f(s);
+            *s != before
+        });
     }
 
     /// Applies an incoming [`ServerMessage::PcStatus`] update from the PC daemon.

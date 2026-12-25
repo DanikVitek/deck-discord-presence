@@ -3,11 +3,13 @@ use core::net::{
     SocketAddr,
 };
 use core::sync::atomic::{
+    AtomicBool,
     AtomicU32,
     Ordering,
 };
 use std::os::unix::fs::{
     FileTypeExt,
+    MetadataExt,
     PermissionsExt,
 };
 use std::path::{
@@ -47,30 +49,47 @@ use tracing::{
 use crate::state::DeckState;
 
 const IPC_BUF_SIZE: usize = 16 * 1024;
+/// Maximum concurrent local `discord-ipc-0` client channels allowed on the Deck.
+pub const MAX_IPC_CHANNELS: usize = 64;
 
 /// Multiplexer registry mapping active local `discord-ipc-0` client channels to their writers.
 #[derive(Debug, Default)]
 pub struct IpcRegistry {
     next_id: AtomicU32,
+    connected: AtomicBool,
     senders: Mutex<HashMap<ChannelId, mpsc::Sender<Vec<u8>>>>,
 }
 
 impl IpcRegistry {
-    /// Creates an empty IPC channel registry.
+    /// Creates an empty, initially disconnected IPC channel registry.
     #[must_use]
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             next_id: AtomicU32::new(1),
+            connected: AtomicBool::new(false),
             senders: Mutex::new(HashMap::new()),
         })
     }
 
-    /// Allocates a new channel ID and registers its outbound writer queue.
+    /// Updates LAN connectivity state; marking disconnected closes all local client channels.
+    pub fn set_connected(&self, connected: bool) {
+        self.connected.store(connected, Ordering::Release);
+        if !connected {
+            self.senders.lock().clear();
+        }
+    }
+
+    /// Allocates a new channel ID and registers its outbound writer queue if connected and under
+    /// [`MAX_IPC_CHANNELS`].
     #[must_use]
-    pub fn register(&self, tx: mpsc::Sender<Vec<u8>>) -> ChannelId {
+    pub fn try_register(&self, tx: mpsc::Sender<Vec<u8>>) -> Option<ChannelId> {
+        let mut senders = self.senders.lock();
+        if !self.connected.load(Ordering::Acquire) || senders.len() >= MAX_IPC_CHANNELS {
+            return None;
+        }
         let id = ChannelId(self.next_id.fetch_add(1, Ordering::Relaxed));
-        self.senders.lock().insert(id, tx);
-        id
+        senders.insert(id, tx);
+        Some(id)
     }
 
     /// Removes a channel ID and returns whether it was registered.
@@ -84,13 +103,26 @@ impl IpcRegistry {
         u32::try_from(self.senders.lock().len()).unwrap_or(u32::MAX)
     }
 
-    /// Delivers bytes received from the PC daemon to the corresponding local IPC client.
-    pub async fn deliver(&self, id: ChannelId, payload: Vec<u8>) {
-        let tx = self.senders.lock().get(&id).cloned();
-        if let Some(sender) = tx
-            && sender.send(payload).await.is_err()
-        {
-            self.senders.lock().remove(&id);
+    /// Attempts to deliver bytes received from the PC daemon without blocking the LAN loop.
+    ///
+    /// Returns `false` if the channel is missing, closed, or stalled (full queue), in which case
+    /// the entry is removed so the caller should emit [`Frame::IpcClose`].
+    pub fn try_deliver(&self, id: ChannelId, payload: Vec<u8>) -> bool {
+        let mut senders = self.senders.lock();
+        let Some(sender) = senders.get(&id) else {
+            return false;
+        };
+        match sender.try_send(payload) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                warn!(%id, "closing stalled local Discord IPC channel (backpressure)");
+                senders.remove(&id);
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                senders.remove(&id);
+                false
+            }
         }
     }
 
@@ -99,7 +131,7 @@ impl IpcRegistry {
         self.senders.lock().remove(&id);
     }
 
-    /// Closes all active local client channels (e.g., on LAN disconnect).
+    /// Closes all active local client channels (e.g., on shutdown).
     pub fn close_all(&self) {
         self.senders.lock().clear();
     }
@@ -116,12 +148,7 @@ pub fn default_unix_socket_path(runtime_dir_override: Option<&Path>) -> PathBuf 
     {
         return PathBuf::from(xdg).join("discord-ipc-0");
     }
-    // SAFETY: `getuid` has no preconditions and cannot fail or cause UB.
-    #[expect(
-        unsafe_code,
-        reason = "calling libc::getuid to resolve /run/user/<uid> fallback path"
-    )]
-    let uid = unsafe { libc::getuid() };
+    let uid = std::fs::metadata("/proc/self").map_or(1000, |meta| meta.uid());
     PathBuf::from(format!("/run/user/{uid}/discord-ipc-0"))
 }
 
@@ -131,7 +158,7 @@ pub async fn run_ipc_listeners(
     unix_socket_path: Arc<Path>,
     bridge_port: u16,
     registry: Arc<IpcRegistry>,
-    to_lan_tx: mpsc::Sender<Frame>,
+    ipc_to_lan_tx: mpsc::Sender<Frame>,
     state: Arc<DeckState>,
     shutdown: CancellationToken,
 ) -> Result<()> {
@@ -183,7 +210,7 @@ pub async fn run_ipc_listeners(
                 match accepted {
                     Ok((stream, _)) => {
                         let reg = Arc::clone(&registry);
-                        let tx = to_lan_tx.clone();
+                        let tx = ipc_to_lan_tx.clone();
                         let st = Arc::clone(&state);
                         let tok = shutdown.child_token();
                         tokio::spawn(handle_local_ipc_client(stream, reg, tx, st, tok));
@@ -196,7 +223,7 @@ pub async fn run_ipc_listeners(
                     Ok((stream, _)) => {
                         let _ = stream.set_nodelay(true);
                         let reg = Arc::clone(&registry);
-                        let tx = to_lan_tx.clone();
+                        let tx = ipc_to_lan_tx.clone();
                         let st = Arc::clone(&state);
                         let tok = shutdown.child_token();
                         tokio::spawn(handle_local_ipc_client(stream, reg, tx, st, tok));
@@ -219,7 +246,7 @@ pub async fn run_ipc_listeners(
 async fn handle_local_ipc_client<S>(
     stream: S,
     registry: Arc<IpcRegistry>,
-    to_lan_tx: mpsc::Sender<Frame>,
+    ipc_to_lan_tx: mpsc::Sender<Frame>,
     state: Arc<DeckState>,
     shutdown: CancellationToken,
 ) where
@@ -227,13 +254,20 @@ async fn handle_local_ipc_client<S>(
 {
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (from_lan_tx, mut from_lan_rx) = mpsc::channel::<Vec<u8>>(64);
-    let channel_id = registry.register(from_lan_tx);
+    let Some(channel_id) = registry.try_register(from_lan_tx) else {
+        debug!("rejecting local Discord IPC client (disconnected or channel limit reached)");
+        return;
+    };
 
     state.update(|s| s.local_ipc_clients = registry.active_count());
     debug!(%channel_id, "local Discord IPC client connected");
 
-    if to_lan_tx.send(Frame::IpcOpen(channel_id)).await.is_err() {
-        registry.remove(channel_id);
+    if ipc_to_lan_tx
+        .send(Frame::IpcOpen(channel_id))
+        .await
+        .is_err()
+    {
+        let _ = registry.remove(channel_id);
         state.update(|s| s.local_ipc_clients = registry.active_count());
         return;
     }
@@ -261,7 +295,7 @@ async fn handle_local_ipc_client<S>(
                             channel: channel_id,
                             payload: buf[..n].to_vec(),
                         };
-                        if to_lan_tx.send(frame).await.is_err() {
+                        if ipc_to_lan_tx.send(frame).await.is_err() {
                             break;
                         }
                     },
@@ -270,8 +304,9 @@ async fn handle_local_ipc_client<S>(
         }
     }
 
-    registry.remove(channel_id);
-    let _ = to_lan_tx.send(Frame::IpcClose(channel_id)).await;
+    if registry.remove(channel_id) {
+        let _ = ipc_to_lan_tx.try_send(Frame::IpcClose(channel_id));
+    }
     state.update(|s| s.local_ipc_clients = registry.active_count());
     debug!(%channel_id, "local Discord IPC client disconnected");
 }

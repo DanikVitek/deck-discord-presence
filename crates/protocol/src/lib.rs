@@ -14,7 +14,6 @@ pub use error::ProtocolError;
 pub use framing::{
     Frame,
     FrameReader,
-    read_frame,
     write_frame,
 };
 pub use messages::{

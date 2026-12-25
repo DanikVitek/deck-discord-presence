@@ -147,34 +147,6 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     }
 }
 
-/// Reads a single frame from `reader`, returning `Ok(None)` on clean EOF at a frame boundary.
-pub async fn read_frame<R: AsyncRead + Unpin>(
-    reader: &mut R,
-) -> Result<Option<Frame>, ProtocolError> {
-    let mut len_buf = [0_u8; 4];
-    match reader.read_exact(&mut len_buf).await {
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(err) => return Err(err.into()),
-    }
-
-    let body_len = u32::from_be_bytes(len_buf) as usize;
-    if body_len > MAX_FRAME_LEN {
-        return Err(ProtocolError::FrameTooLarge {
-            len: body_len,
-            max: MAX_FRAME_LEN,
-        });
-    }
-
-    let tag = reader.read_u8().await?;
-    let mut body = vec![0_u8; body_len];
-    if body_len > 0 {
-        reader.read_exact(&mut body).await?;
-    }
-
-    Ok(Some(decode_frame(tag, &body)?))
-}
-
 /// Writes a single frame to `writer` as one coalesced buffer write and flushes it.
 pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,

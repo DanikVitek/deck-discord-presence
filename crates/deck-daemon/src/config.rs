@@ -4,18 +4,20 @@ use anyhow::{
     Context,
     Result,
 };
+use deck_discord_protocol::fs::{
+    read_etc_hostname,
+    write_private_file,
+};
 use deck_discord_protocol::{
     DEFAULT_DISCOVERY_PORT,
     DEFAULT_IPC_BRIDGE_PORT,
     DEFAULT_TCP_PORT,
     OsKind,
-    auth,
 };
 use serde::{
     Deserialize,
     Serialize,
 };
-use tokio::io::AsyncWriteExt;
 
 /// Validated connection parameters for an active, paired PC relay daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,7 +160,10 @@ impl DeckConfig {
             cfg.sanitize();
             return Ok(cfg);
         }
-        let cfg = Self::default();
+        let cfg = Self {
+            device_name: resolve_default_device_name().await,
+            ..Self::default()
+        };
         cfg.save(settings_dir).await?;
         Ok(cfg)
     }
@@ -168,66 +173,27 @@ impl DeckConfig {
         tokio::fs::create_dir_all(settings_dir).await?;
         let path = settings_dir.join("settings.json");
         let serialized = serde_json::to_vec_pretty(self)?;
-        write_private_file(&path, &serialized).await
+        write_private_file(&path, &serialized)
+            .await
+            .with_context(|| format!("failed to write {}", path.display()))
     }
 }
 
-async fn write_private_file(path: &Path, content: &[u8]) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("settings.json");
-    let nonce = auth::generate_nonce_hex();
-    let tmp_path = parent.join(format!(".{file_name}.{}.tmp", &nonce[..12]));
-
-    let write_res = async {
-        let mut options = tokio::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options
-            .open(&tmp_path)
-            .await
-            .with_context(|| format!("failed to create temporary file {}", tmp_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .await
-                .with_context(|| {
-                    format!("failed to restrict permissions on {}", tmp_path.display())
-                })?;
-        }
-        file.write_all(content)
-            .await
-            .with_context(|| format!("failed to write temporary file {}", tmp_path.display()))?;
-        file.sync_all()
-            .await
-            .with_context(|| format!("failed to sync temporary file {}", tmp_path.display()))?;
-        drop(file);
-        tokio::fs::rename(&tmp_path, path)
-            .await
-            .with_context(|| format!("failed to replace {}", path.display()))?;
-        Ok(())
+async fn resolve_default_device_name() -> String {
+    if let Some(name) = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        return name;
     }
-    .await;
-
-    if write_res.is_err() {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-    }
-    write_res
+    read_etc_hostname()
+        .await
+        .unwrap_or_else(|| "Steam Deck".to_owned())
 }
 
 fn default_device_name() -> String {
     std::env::var("HOSTNAME")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::fs::read_to_string("/etc/hostname")
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-        })
         .unwrap_or_else(|| "Steam Deck".to_owned())
 }

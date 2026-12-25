@@ -22,6 +22,7 @@ pub use config::{
 };
 pub use proc_watcher::GameEvent;
 pub use state::{
+    ConnectedPeer,
     ConnectionState,
     DeckState,
     DeckStateSnapshot,

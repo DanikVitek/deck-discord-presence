@@ -14,10 +14,11 @@ use deck_discord_protocol::discovery::DiscoverPacket;
 use deck_discord_protocol::{
     ClientMessage,
     Frame,
+    FrameReader,
     OsKind,
+    PROTOCOL_VERSION,
     ServerMessage,
     auth,
-    read_frame,
     write_frame,
 };
 use serde::{
@@ -48,11 +49,13 @@ use crate::config::{
 };
 use crate::ipc_listener::IpcRegistry;
 use crate::state::{
+    ConnectedPeer,
     ConnectionState,
     DeckState,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const PAIR_TIMEOUT: Duration = Duration::from_secs(12);
 
 enum SessionExit {
     Shutdown,
@@ -60,11 +63,18 @@ enum SessionExit {
     Disconnected,
 }
 
+/// Outbound queues feeding the active LAN session.
+#[derive(Debug)]
+pub struct LanOutbound {
+    pub control_rx: mpsc::Receiver<ClientMessage>,
+    pub ipc_rx: mpsc::Receiver<Frame>,
+}
+
 async fn read_server_control<R: tokio::io::AsyncRead + Unpin>(
-    reader: &mut R,
+    frame_reader: &mut FrameReader<R>,
     stage: &str,
 ) -> Result<ServerMessage> {
-    let frame = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(reader))
+    let frame = tokio::time::timeout(HANDSHAKE_TIMEOUT, frame_reader.read_frame())
         .await
         .with_context(|| format!("timed out waiting for {stage}"))??
         .with_context(|| format!("PC closed connection before {stage}"))?;
@@ -72,6 +82,15 @@ async fn read_server_control<R: tokio::io::AsyncRead + Unpin>(
         bail!("expected control frame for {stage}");
     };
     Ok(serde_json::from_slice(&raw)?)
+}
+
+fn check_protocol_version(peer_version: u16) -> Result<()> {
+    if peer_version != PROTOCOL_VERSION {
+        bail!(
+            "protocol version mismatch (PC uses v{peer_version}, Deck expects v{PROTOCOL_VERSION})"
+        );
+    }
+    Ok(())
 }
 
 /// A PC daemon discovered via UDP LAN broadcast.
@@ -125,9 +144,11 @@ pub async fn discover_pcs(discovery_port: u16, timeout: Duration) -> Result<Vec<
             hostname,
             os,
             tcp_port,
+            protocol_version,
             pairing_open,
             ..
         }) = DiscoverPacket::decode(&buf[..len])
+            && protocol_version == PROTOCOL_VERSION
             && !seen_ids.contains(pc_id.as_str())
         {
             seen_ids.insert(pc_id.clone());
@@ -152,20 +173,39 @@ pub async fn pair_with_pc(
     pin: &str,
     device_name: &str,
 ) -> Result<PairSuccess> {
+    tokio::time::timeout(
+        PAIR_TIMEOUT,
+        pair_with_pc_inner(host, port, pin, device_name),
+    )
+    .await
+    .context("pairing timed out")?
+}
+
+async fn pair_with_pc_inner(
+    host: &str,
+    port: u16,
+    pin: &str,
+    device_name: &str,
+) -> Result<PairSuccess> {
     let addr = format!("{host}:{port}");
-    let stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&addr))
+    let stream = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(&addr))
         .await
         .with_context(|| format!("timed out connecting to {addr}"))?
         .with_context(|| format!("failed connecting to {addr}"))?;
     let _ = stream.set_nodelay(true);
-    let (mut reader, mut writer) = stream.into_split();
+    let (reader, mut writer) = stream.into_split();
+    let mut frame_reader = FrameReader::new(reader);
 
     let ServerMessage::Hello {
-        pc_hostname, pc_os, ..
-    } = read_server_control(&mut reader, "Hello").await?
+        protocol_version,
+        pc_hostname,
+        pc_os,
+        ..
+    } = read_server_control(&mut frame_reader, "Hello").await?
     else {
         bail!("expected Hello message from PC");
     };
+    check_protocol_version(protocol_version)?;
 
     let req = ClientMessage::PairRequest {
         pin: pin.to_owned(),
@@ -173,7 +213,7 @@ pub async fn pair_with_pc(
     };
     write_frame(&mut writer, &Frame::client_message(&req)?).await?;
 
-    match read_server_control(&mut reader, "PairResult").await? {
+    match read_server_control(&mut frame_reader, "PairResult").await? {
         ServerMessage::PairAccepted { auth_token } => Ok(PairSuccess {
             pc_hostname,
             pc_os,
@@ -190,7 +230,7 @@ pub async fn run_connection_loop(
     mut desired_rx: watch::Receiver<LanDesiredState>,
     state: Arc<DeckState>,
     registry: Arc<IpcRegistry>,
-    mut outgoing_rx: mpsc::Receiver<Frame>,
+    mut outbound: LanOutbound,
     shutdown: CancellationToken,
 ) {
     let mut backoff_secs = 1_u64;
@@ -203,7 +243,7 @@ pub async fn run_connection_loop(
         let target = match desired {
             LanDesiredState::Disabled => {
                 reset_disconnected_state(&state, ConnectionState::Disabled, None);
-                if !wait_while_idle(&mut desired_rx, &mut outgoing_rx, &shutdown).await {
+                if !wait_while_idle(&mut desired_rx, &mut outbound, &shutdown).await {
                     break;
                 }
                 backoff_secs = 1;
@@ -211,7 +251,7 @@ pub async fn run_connection_loop(
             }
             LanDesiredState::NotPaired => {
                 reset_disconnected_state(&state, ConnectionState::NotPaired, None);
-                if !wait_while_idle(&mut desired_rx, &mut outgoing_rx, &shutdown).await {
+                if !wait_while_idle(&mut desired_rx, &mut outbound, &shutdown).await {
                     break;
                 }
                 backoff_secs = 1;
@@ -229,15 +269,13 @@ pub async fn run_connection_loop(
             &mut desired_rx,
             &state,
             &registry,
-            &mut outgoing_rx,
+            &mut outbound,
             &shutdown,
         )
         .await;
 
-        registry.close_all();
-
-        // Drain stale queued IPC data frames from the dead connection.
-        while outgoing_rx.try_recv().is_ok() {}
+        registry.set_connected(false);
+        drain_ipc(&mut outbound.ipc_rx);
 
         match outcome {
             Ok(SessionExit::Shutdown) => break,
@@ -259,22 +297,12 @@ pub async fn run_connection_loop(
             }
         }
 
-        if shutdown.is_cancelled() {
+        if shutdown.is_cancelled()
+            || !wait_backoff(backoff_secs, &mut desired_rx, &mut outbound, &shutdown).await
+        {
             break;
         }
-
-        tokio::select! {
-            () = shutdown.cancelled() => break,
-            changed = desired_rx.changed() => {
-                if changed.is_err() {
-                    break;
-                }
-                backoff_secs = 1;
-            },
-            () = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {
-                backoff_secs = (backoff_secs * 2).min(15);
-            },
-        }
+        backoff_secs = (backoff_secs * 2).min(15);
     }
 }
 
@@ -286,21 +314,58 @@ fn reset_disconnected_state(
     state.update(|s| {
         s.connection_state = connection_state;
         s.last_error = last_error;
+        s.connected_peer = None;
         s.pc_status = None;
     });
 }
 
+fn drain_ipc(ipc_rx: &mut mpsc::Receiver<Frame>) {
+    while ipc_rx.try_recv().is_ok() {}
+}
+
 async fn wait_while_idle(
     desired_rx: &mut watch::Receiver<LanDesiredState>,
-    outgoing_rx: &mut mpsc::Receiver<Frame>,
+    outbound: &mut LanOutbound,
     shutdown: &CancellationToken,
 ) -> bool {
     loop {
         tokio::select! {
             () = shutdown.cancelled() => return false,
             changed = desired_rx.changed() => return changed.is_ok(),
-            out = outgoing_rx.recv() => {
-                if out.is_none() {
+            ctrl = outbound.control_rx.recv() => {
+                if ctrl.is_none() {
+                    return false;
+                }
+            },
+            ipc = outbound.ipc_rx.recv() => {
+                if ipc.is_none() {
+                    return false;
+                }
+            },
+        }
+    }
+}
+
+async fn wait_backoff(
+    backoff_secs: u64,
+    desired_rx: &mut watch::Receiver<LanDesiredState>,
+    outbound: &mut LanOutbound,
+    shutdown: &CancellationToken,
+) -> bool {
+    let sleep = tokio::time::sleep(Duration::from_secs(backoff_secs));
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => return false,
+            changed = desired_rx.changed() => return changed.is_ok(),
+            () = &mut sleep => return true,
+            ctrl = outbound.control_rx.recv() => {
+                if ctrl.is_none() {
+                    return false;
+                }
+            },
+            ipc = outbound.ipc_rx.recv() => {
+                if ipc.is_none() {
                     return false;
                 }
             },
@@ -311,24 +376,27 @@ async fn wait_while_idle(
 async fn connect_and_authenticate(
     target: &LanTarget,
     state: &DeckState,
-) -> Result<(OwnedReadHalf, OwnedWriteHalf)> {
+) -> Result<(FrameReader<OwnedReadHalf>, OwnedWriteHalf)> {
     let addr = format!("{}:{}", target.host, target.port);
     let stream = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(&addr))
         .await
         .with_context(|| format!("timed out connecting to {addr}"))?
         .with_context(|| format!("failed connecting to {addr}"))?;
     let _ = stream.set_nodelay(true);
-    let (mut reader, mut writer) = stream.into_split();
+    let (reader, mut writer) = stream.into_split();
+    let mut frame_reader = FrameReader::new(reader);
 
     let ServerMessage::Hello {
+        protocol_version,
         nonce_hex,
         pc_hostname,
         pc_os,
         ..
-    } = read_server_control(&mut reader, "Hello").await?
+    } = read_server_control(&mut frame_reader, "Hello").await?
     else {
         bail!("expected Hello message");
     };
+    check_protocol_version(protocol_version)?;
 
     let response_hmac_hex = auth::compute_auth_hmac_hex(&target.token, &nonce_hex)?;
     let auth_msg = ClientMessage::AuthResponse {
@@ -337,7 +405,7 @@ async fn connect_and_authenticate(
     };
     write_frame(&mut writer, &Frame::client_message(&auth_msg)?).await?;
 
-    match read_server_control(&mut reader, "AuthResult").await? {
+    match read_server_control(&mut frame_reader, "AuthResult").await? {
         ServerMessage::AuthAccepted => {}
         ServerMessage::AuthRejected { error } => bail!("{error}"),
         _ => bail!("unexpected reply to AuthResponse"),
@@ -347,11 +415,34 @@ async fn connect_and_authenticate(
     state.update(|s| {
         s.connection_state = ConnectionState::Connected;
         s.last_error = None;
-        s.config.pc_hostname = Some(pc_hostname);
-        s.config.pc_os = Some(pc_os);
+        s.connected_peer = Some(ConnectedPeer {
+            hostname: pc_hostname,
+            os: pc_os,
+        });
     });
 
-    Ok((reader, writer))
+    Ok((frame_reader, writer))
+}
+
+fn spawn_session_writer(
+    mut writer: OwnedWriteHalf,
+    cancel: CancellationToken,
+) -> (mpsc::Sender<Frame>, tokio::task::JoinHandle<()>) {
+    let (tx, mut rx) = mpsc::channel::<Frame>(256);
+    let handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                item = rx.recv() => {
+                    let Some(frame) = item else { break };
+                    if write_frame(&mut writer, &frame).await.is_err() {
+                        break;
+                    }
+                },
+            }
+        }
+    });
+    (tx, handle)
 }
 
 async fn run_single_session(
@@ -359,10 +450,10 @@ async fn run_single_session(
     desired_rx: &mut watch::Receiver<LanDesiredState>,
     state: &DeckState,
     registry: &IpcRegistry,
-    outgoing_rx: &mut mpsc::Receiver<Frame>,
+    outbound: &mut LanOutbound,
     shutdown: &CancellationToken,
 ) -> Result<SessionExit> {
-    let (mut reader, mut writer) = tokio::select! {
+    let (mut frame_reader, writer) = tokio::select! {
         () = shutdown.cancelled() => return Ok(SessionExit::Shutdown),
         changed = desired_rx.changed() => {
             return Ok(if changed.is_ok() {
@@ -374,41 +465,79 @@ async fn run_single_session(
         res = connect_and_authenticate(target, state) => res?,
     };
 
-    // Immediately sync the active game if one is already running on connect.
-    if let Some(game) = state.active_game() {
-        let start = ClientMessage::GameStarted(game);
-        write_frame(&mut writer, &Frame::client_message(&start)?).await?;
-    }
+    let writer_cancel = shutdown.child_token();
+    let (writer_tx, writer_task) = spawn_session_writer(writer, writer_cancel.clone());
+    registry.set_connected(true);
 
+    // Explicitly reconcile PC presence on every connect (prevents orphaned stubs on idle reconnect).
+    let initial_msg = state
+        .active_game_for_relay()
+        .map_or(ClientMessage::GameStopped, ClientMessage::GameStarted);
+    let _ = writer_tx.send(Frame::client_message(&initial_msg)?).await;
+
+    let exit = run_session_io(
+        &mut frame_reader,
+        &writer_tx,
+        desired_rx,
+        state,
+        registry,
+        outbound,
+        shutdown,
+    )
+    .await;
+
+    writer_cancel.cancel();
+    drop(writer_tx);
+    let _ = writer_task.await;
+    exit
+}
+
+async fn run_session_io(
+    frame_reader: &mut FrameReader<OwnedReadHalf>,
+    writer_tx: &mpsc::Sender<Frame>,
+    desired_rx: &mut watch::Receiver<LanDesiredState>,
+    state: &DeckState,
+    registry: &IpcRegistry,
+    outbound: &mut LanOutbound,
+    shutdown: &CancellationToken,
+) -> Result<SessionExit> {
     let mut ping_interval = tokio::time::interval(Duration::from_secs(10));
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
+            biased;
             () = shutdown.cancelled() => {
-                let _ = write_frame(&mut writer, &Frame::client_message(&ClientMessage::GameStopped)?).await;
+                if let Ok(frame) = Frame::client_message(&ClientMessage::GameStopped) {
+                    let _ = writer_tx.try_send(frame);
+                }
                 return Ok(SessionExit::Shutdown);
             },
             changed = desired_rx.changed() => {
-                let _ = write_frame(&mut writer, &Frame::client_message(&ClientMessage::GameStopped)?).await;
+                if let Ok(frame) = Frame::client_message(&ClientMessage::GameStopped) {
+                    let _ = writer_tx.try_send(frame);
+                }
                 return Ok(if changed.is_ok() {
                     SessionExit::TargetChanged
                 } else {
                     SessionExit::Shutdown
                 });
             },
-            _ = ping_interval.tick() => {
-                write_frame(&mut writer, &Frame::client_message(&ClientMessage::Ping)?).await?;
-            },
-            out = outgoing_rx.recv() => {
-                match out {
-                    Some(frame) => {
-                        write_frame(&mut writer, &frame).await?;
-                    },
-                    None => return Ok(SessionExit::Shutdown),
+            ctrl = outbound.control_rx.recv() => {
+                let Some(msg) = ctrl else { return Ok(SessionExit::Shutdown) };
+                let frame = Frame::client_message(&msg)?;
+                if writer_tx.send(frame).await.is_err() {
+                    return Ok(SessionExit::Disconnected);
                 }
             },
-            incoming = read_frame(&mut reader) => {
+            _ = ping_interval.tick() => {
+                if let Ok(frame) = Frame::client_message(&ClientMessage::Ping)
+                    && writer_tx.try_send(frame).is_err()
+                {
+                    return Ok(SessionExit::Disconnected);
+                }
+            },
+            incoming = frame_reader.read_frame() => {
                 let Some(frame) = incoming? else {
                     return Ok(SessionExit::Disconnected);
                 };
@@ -419,12 +548,20 @@ async fn run_single_session(
                         }
                     },
                     Frame::IpcData { channel, payload } => {
-                        registry.deliver(channel, payload).await;
+                        if !registry.try_deliver(channel, payload) {
+                            let _ = writer_tx.try_send(Frame::IpcClose(channel));
+                        }
                     },
                     Frame::IpcClose(channel) => {
                         registry.close_channel(channel);
                     },
                     Frame::IpcOpen(_) => {},
+                }
+            },
+            ipc = outbound.ipc_rx.recv() => {
+                let Some(frame) = ipc else { return Ok(SessionExit::Shutdown) };
+                if writer_tx.send(frame).await.is_err() {
+                    return Ok(SessionExit::Disconnected);
                 }
             },
         }

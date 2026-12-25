@@ -31,7 +31,6 @@ directories = "6.0.0"
 hashbrown = { version = "0.17.2", features = ["serde"] }
 hex = "0.4.3"
 hmac = "0.13.0"
-libc = "0.2.192"
 notify-rust = { version = "4.19.1", default-features = false, features = ["z-with-tokio"] }
 parking_lot = "0.13.0"
 rand = "0.10.5"

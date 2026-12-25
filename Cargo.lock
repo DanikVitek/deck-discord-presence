@@ -373,7 +373,6 @@ dependencies = [
  "deck-discord-protocol",
  "directories",
  "hashbrown",
- "libc",
  "parking_lot",
  "serde",
  "serde_json",
