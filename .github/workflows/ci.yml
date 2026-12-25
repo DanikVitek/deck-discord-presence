@@ -16,6 +16,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_WARNINGS: deny
 
 jobs:
   rust-fmt:
@@ -42,6 +43,10 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked
+      - name: Rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps
 
   rust-windows:
     name: Rust Lint & Test (Windows)
@@ -63,6 +68,15 @@ jobs:
       - name: Test
         run: >-
           cargo test --locked
+          -p deck-discord-protocol
+          -p deck-discord-stub
+          -p deck-discord-pc
+          -p deck-discord-pipe-bridge
+      - name: Rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: >-
+          cargo doc --locked --no-deps
           -p deck-discord-protocol
           -p deck-discord-stub
           -p deck-discord-pc

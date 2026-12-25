@@ -41,7 +41,7 @@ sha2 = "0.11.3"
 subtle = "2.6.1"
 tempfile = "3.27.0"
 thiserror = "2.0.24"
-tokio = { version = "1.55.0", features = ["full"] }
+tokio = { version = "1.55.0", default-features = false }
 tokio-util = "0.7.20"
 toml = "1.2.3"
 tracing = "0.1.45"
@@ -53,6 +53,23 @@ zbus = { version = "6.8.0", default-features = false, features = ["tokio", "prox
 [workspace.lints.rust]
 unsafe_code = "deny"
 missing_debug_implementations = "warn"
+dead_code_pub_in_binary = "warn"
+raw_borrows_via_references = "warn"
+
+[workspace.lints.cargo]
+unused_dependencies = "warn"
+unused_workspace_dependencies = "warn"
+unused_workspace_package_fields = "warn"
+missing_lints_inheritance = "warn"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "warn"
+bare_urls = "warn"
+invalid_html_tags = "warn"
+redundant_explicit_links = "warn"
+invalid_markdown_table = "warn"
+unused_footnote_definition = "warn"
 
 [workspace.lints.clippy]
 disallowed_types = "warn"
