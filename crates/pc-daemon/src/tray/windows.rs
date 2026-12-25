@@ -1,10 +1,15 @@
+use core::ptr;
+use core::time::Duration;
 use std::thread;
 
 use anyhow::{
     Result,
     anyhow,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{
+    mpsc,
+    oneshot,
+};
 use tokio_util::sync::CancellationToken;
 use tray_icon::menu::{
     CheckMenuItem,
@@ -18,7 +23,6 @@ use tray_icon::{
     TrayIcon,
     TrayIconBuilder,
 };
-use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW,
     MSG,
@@ -103,7 +107,7 @@ pub async fn spawn(
 ) -> Result<()> {
     let initial = state.snapshot();
     let mut rx = state.subscribe();
-    let (init_tx, init_rx) = tokio::sync::oneshot::channel::<Result<()>>();
+    let (init_tx, init_rx) = oneshot::channel::<Result<()>>();
 
     thread::Builder::new()
         .name("tray-win32".to_owned())
@@ -155,7 +159,7 @@ pub async fn spawn(
                     }
                 }
 
-                thread::sleep(core::time::Duration::from_millis(50));
+                thread::sleep(Duration::from_millis(50));
             }
         })
         .map_err(|err| anyhow!("failed spawning Windows tray thread: {err}"))?;
@@ -175,14 +179,7 @@ fn pump_win32_messages(msg: &mut MSG) {
     // SAFETY: `msg` is a valid, aligned `MSG` struct and null `HWND` pumps all
     // queued messages for the current tray thread's message loop.
     unsafe {
-        while PeekMessageW(
-            msg,
-            core::ptr::null_mut::<core::ffi::c_void>() as HWND,
-            0,
-            0,
-            PM_REMOVE,
-        ) != 0
-        {
+        while PeekMessageW(msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
             TranslateMessage(msg);
             DispatchMessageW(msg);
         }
