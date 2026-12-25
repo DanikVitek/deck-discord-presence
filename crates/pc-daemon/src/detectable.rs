@@ -1,3 +1,4 @@
+use core::fmt::NumBuffer;
 use core::time::Duration;
 use std::path::Path;
 use std::time::{
@@ -376,8 +377,10 @@ impl DetectableDb {
 
         // 4. Unique executable basename match (skips ambiguous names claimed by multiple apps)
         if let Some(BasenameEntry::Unique(idx)) = self.by_exe_basename.get(&norm_exe_name)
-            && let Some((_score, matched)) =
-                self.build_match(*idx, pc_os, &norm_exe_name, MatchSource::ExecutableBasename)
+            && let Some((_score, app_idx, strategy)) =
+                self.score_candidate(*idx, pc_os, &norm_exe_name)
+            && let Some(matched) =
+                self.materialize_match(app_idx, strategy, MatchSource::ExecutableBasename)
         {
             if matches!(matched.strategy, PresenceStrategy::Stub(_)) {
                 return Some(matched);
@@ -395,49 +398,76 @@ impl DetectableDb {
         game_exe_name: &str,
         match_source: MatchSource,
     ) -> Option<MatchedGame> {
-        candidates
+        let (_score, app_idx, strategy) = candidates
             .iter()
-            .filter_map(|&idx| self.build_match(idx, pc_os, game_exe_name, match_source))
-            .max_by_key(|(score, _)| *score)
-            .map(|(_score, matched)| matched)
+            .filter_map(|&idx| self.score_candidate(idx, pc_os, game_exe_name))
+            .max_by_key(|(score, _, _)| *score)?;
+        self.materialize_match(app_idx, strategy, match_source)
     }
 
-    fn build_match(
+    fn score_candidate(
         &self,
         idx: usize,
         pc_os: OsKind,
         game_exe_name: &str,
-        match_source: MatchSource,
-    ) -> Option<(u8, MatchedGame)> {
+    ) -> Option<(u8, usize, CandidateStrategy)> {
         let app = self.apps.get(idx)?;
-        let app_id = (!app.id.trim().is_empty()).then(|| DiscordAppId(app.id.clone()));
-        if let Some((score, exe, relative_exe_path)) =
+        if let Some((score, exe_idx, relative_exe_path)) =
             select_executable(&app.executables, pc_os, game_exe_name)
         {
             return Some((
                 score,
-                MatchedGame {
-                    name: app.name.clone(),
-                    match_source,
-                    strategy: PresenceStrategy::Stub(StubTarget {
-                        relative_exe_path,
-                        arguments: exe.arguments.clone(),
-                        discord_app_id: app_id,
-                    }),
+                idx,
+                CandidateStrategy::Stub {
+                    exe_idx,
+                    relative_exe_path,
                 },
             ));
         }
-        Some((
-            10,
-            MatchedGame {
-                name: app.name.clone(),
-                match_source,
-                strategy: PresenceStrategy::RpcFallback {
-                    discord_app_id: app_id?,
-                },
-            },
-        ))
+        if app.id.trim().is_empty() {
+            return None;
+        }
+        Some((10, idx, CandidateStrategy::RpcFallback))
     }
+
+    fn materialize_match(
+        &self,
+        idx: usize,
+        strategy: CandidateStrategy,
+        match_source: MatchSource,
+    ) -> Option<MatchedGame> {
+        let app = self.apps.get(idx)?;
+        let app_id = (!app.id.trim().is_empty()).then(|| DiscordAppId(app.id.clone()));
+        let strategy = match strategy {
+            CandidateStrategy::Stub {
+                exe_idx,
+                relative_exe_path,
+            } => {
+                let exe = app.executables.get(exe_idx)?;
+                PresenceStrategy::Stub(StubTarget {
+                    relative_exe_path,
+                    arguments: exe.arguments.clone(),
+                    discord_app_id: app_id,
+                })
+            }
+            CandidateStrategy::RpcFallback => PresenceStrategy::RpcFallback {
+                discord_app_id: app_id?,
+            },
+        };
+        Some(MatchedGame {
+            name: app.name.clone(),
+            match_source,
+            strategy,
+        })
+    }
+}
+
+enum CandidateStrategy {
+    Stub {
+        exe_idx: usize,
+        relative_exe_path: RelativeExePath,
+    },
+    RpcFallback,
 }
 
 fn push_unique(vec: &mut Vec<usize>, idx: usize) {
@@ -499,7 +529,7 @@ fn find_custom_mapping<'a>(
         return None;
     }
     if let Some(app_id) = game.app_id {
-        let mut buf = core::fmt::NumBuffer::new();
+        let mut buf = NumBuffer::new();
         if let Some(mapping) = custom_mappings.get(app_id.0.format_into(&mut buf)) {
             return Some(mapping);
         }
@@ -519,11 +549,11 @@ fn find_custom_mapping<'a>(
 ///
 /// On Linux and macOS, native entries are preferred first; if none exist, we fall back to
 /// `win32` entries so the stub spawns at the Windows `.exe` subpath.
-fn select_executable<'a>(
-    executables: &'a [DetectableExecutable],
+fn select_executable(
+    executables: &[DetectableExecutable],
     pc_os: OsKind,
     game_exe_name: &str,
-) -> Option<(u8, &'a DetectableExecutable, RelativeExePath)> {
+) -> Option<(u8, usize, RelativeExePath)> {
     let win_os = OsKind::Windows.as_discord_os();
     let preferred_os: &[&str] = match pc_os {
         OsKind::Windows => &[win_os],
@@ -534,12 +564,13 @@ fn select_executable<'a>(
 
     executables
         .iter()
-        .filter_map(|exe| {
+        .enumerate()
+        .filter_map(|(exe_idx, exe)| {
             let os_rank = preferred_os
                 .iter()
                 .position(|target| exe.os.eq_ignore_ascii_case(target))?;
             let norm = normalize_exe_path(&exe.name);
-            let rel_path = RelativeExePath::parse(&norm).ok()?;
+            let rel_path = RelativeExePath::parse_normalized(&norm).ok()?;
             let mut score = match (os_rank, exe.is_launcher) {
                 (0, false) => 50_u8,
                 (_, false) => 40_u8,
@@ -549,15 +580,22 @@ fn select_executable<'a>(
             if !game_exe_name.is_empty() && exe_basename(&norm) == Some(game_exe_name) {
                 score += 1;
             }
-            Some((score, exe, rel_path))
+            Some((score, exe_idx, rel_path))
         })
         .max_by_key(|(score, _, _)| *score)
 }
 
 fn normalize_exe_path(raw: &str) -> String {
-    let replaced = raw.trim().replace('\\', "/");
-    let stripped = replaced.trim_start_matches('/').trim_start_matches('>');
-    stripped.to_ascii_lowercase()
+    let stripped = raw.trim().trim_start_matches(['/', '\\', '>']);
+    let mut out = String::with_capacity(stripped.len());
+    for ch in stripped.chars() {
+        out.push(if ch == '\\' {
+            '/'
+        } else {
+            ch.to_ascii_lowercase()
+        });
+    }
+    out
 }
 
 fn normalize_title(raw: &str) -> String {
@@ -571,18 +609,14 @@ fn exe_basename(normalized_path: &str) -> Option<&str> {
     normalized_path.rsplit('/').next().filter(|s| !s.is_empty())
 }
 
-fn candidate_suffixes(normalized_path: &str) -> Vec<&str> {
-    let mut suffixes = Vec::new();
+fn candidate_suffixes(normalized_path: &str) -> impl Iterator<Item = &str> {
     let trimmed = normalized_path.trim_matches('/');
-    if !trimmed.is_empty() {
-        suffixes.push(trimmed);
-    }
-    for (idx, ch) in trimmed.char_indices() {
-        if ch == '/' && idx + 1 < trimmed.len() {
-            suffixes.push(&trimmed[idx + 1..]);
-        }
-    }
-    suffixes
+    let first = (!trimmed.is_empty()).then_some(trimmed);
+    let rest = trimmed
+        .char_indices()
+        .filter(|&(idx, ch)| ch == '/' && idx + 1 < trimmed.len())
+        .map(|(idx, _)| &trimmed[idx + 1..]);
+    first.into_iter().chain(rest)
 }
 
 fn now_unix_secs() -> u64 {

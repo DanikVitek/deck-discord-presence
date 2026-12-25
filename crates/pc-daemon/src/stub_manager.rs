@@ -1,4 +1,5 @@
 use core::fmt;
+use std::borrow::Cow;
 use std::path::{
     Component,
     Path,
@@ -36,21 +37,29 @@ impl RelativeExePath {
     /// Parses and sanitizes a relative executable path, rejecting traversal, absolute paths,
     /// Windows drive prefixes, empty paths, and NUL bytes.
     pub fn parse(raw: &str) -> Result<Self> {
-        if raw.contains('\0') {
+        let normalized: Cow<'_, str> = if raw.contains('\\') {
+            Cow::Owned(raw.replace('\\', "/"))
+        } else {
+            Cow::Borrowed(raw)
+        };
+        Self::parse_normalized(&normalized)
+    }
+
+    pub(crate) fn parse_normalized(normalized: &str) -> Result<Self> {
+        if normalized.contains('\0') {
             bail!("relative path contains NUL byte");
         }
-        let normalized = raw.replace('\\', "/");
         let trimmed = normalized.trim();
         if trimmed.is_empty() {
             bail!("relative path is empty");
         }
         if trimmed.starts_with('/') {
-            bail!("absolute paths are not allowed: {raw}");
+            bail!("absolute paths are not allowed: {normalized}");
         }
         // Reject Windows drive prefixes like `C:/...` on all platforms.
         let bytes = trimmed.as_bytes();
         if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-            bail!("drive-prefixed paths are not allowed: {raw}");
+            bail!("drive-prefixed paths are not allowed: {normalized}");
         }
 
         let mut clean = PathBuf::new();
@@ -59,12 +68,12 @@ impl RelativeExePath {
                 Component::Normal(seg) => clean.push(seg),
                 Component::CurDir => {}
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    bail!("unsafe path component in `{raw}`");
+                    bail!("unsafe path component in `{normalized}`");
                 }
             }
         }
         if clean.as_os_str().is_empty() {
-            bail!("relative path resolved to empty: {raw}");
+            bail!("relative path resolved to empty: {normalized}");
         }
         Ok(Self(clean))
     }
@@ -152,15 +161,20 @@ impl StubManager {
         game_name: &str,
         target: &StubTarget,
         game: &GameInfo,
-    ) -> Result<PathBuf> {
-        if let Some(active) = self.active.as_mut()
-            && active.game_name == game_name
-            && active.discord_app_id == target.discord_app_id
-            && active.relative_exe_path == target.relative_exe_path
-            && active.arguments == target.arguments
-            && matches!(active.child.try_wait(), Ok(None))
-        {
-            return Ok(active.exe_path.clone());
+    ) -> Result<&Path> {
+        if self.active.as_mut().is_some_and(|active| {
+            active.game_name == game_name
+                && active.discord_app_id == target.discord_app_id
+                && active.relative_exe_path == target.relative_exe_path
+                && active.arguments == target.arguments
+                && matches!(active.child.try_wait(), Ok(None))
+        }) {
+            return Ok(self
+                .active
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("active stub missing"))?
+                .exe_path
+                .as_path());
         }
 
         self.stop_stub().await;
@@ -219,8 +233,7 @@ impl StubManager {
             "started stub process"
         );
 
-        let result_path = target_path.clone();
-        self.active = Some(ActiveStub {
+        let active = self.active.insert(ActiveStub {
             child,
             exe_path: target_path,
             stop_root,
@@ -230,7 +243,7 @@ impl StubManager {
             relative_exe_path: target.relative_exe_path.clone(),
             arguments: target.arguments.clone(),
         });
-        Ok(result_path)
+        Ok(active.exe_path.as_path())
     }
 
     /// Terminates any running stub process and cleans up files we created.
@@ -412,8 +425,21 @@ fn cleanup_stub_files_sync(exe_path: &Path, created_manifest: Option<&Path>, sto
     }
 }
 
-fn escape_vdf(raw: &str) -> String {
-    raw.replace('\\', "\\\\").replace('"', "\\\"")
+fn escape_vdf(raw: &str) -> impl fmt::Display + '_ {
+    fmt::from_fn(move |f| {
+        let mut rest = raw;
+        while let Some(idx) = rest.find(['\\', '"']) {
+            f.write_str(&rest[..idx])?;
+            let escaped = if rest.as_bytes()[idx] == b'\\' {
+                "\\\\"
+            } else {
+                "\\\""
+            };
+            f.write_str(escaped)?;
+            rest = &rest[idx + 1..];
+        }
+        f.write_str(rest)
+    })
 }
 
 #[cfg(test)]
@@ -431,6 +457,15 @@ mod tests {
 
         let ok = sanitize_relative_path("GameDir\\Bin\\Game.exe").expect("valid path");
         assert_eq!(ok, PathBuf::from("GameDir").join("Bin").join("Game.exe"));
+    }
+
+    #[test]
+    fn escapes_vdf_backslashes_and_quotes() {
+        assert_eq!(escape_vdf("Portal 2").to_string(), "Portal 2");
+        assert_eq!(
+            escape_vdf(r#"Game "A"\B\C"#).to_string(),
+            r#"Game \"A\"\\B\\C"#
+        );
     }
 
     #[cfg(unix)]
@@ -469,7 +504,8 @@ mod tests {
         let spawned_path = manager
             .start_stub("Test Game", &target, &game)
             .await
-            .expect("spawn stub");
+            .expect("spawn stub")
+            .to_path_buf();
         assert!(
             tokio::fs::try_exists(&spawned_path)
                 .await

@@ -1,3 +1,4 @@
+use core::fmt;
 use core::sync::atomic::{
     AtomicU64,
     Ordering,
@@ -78,7 +79,7 @@ pub enum EnsureOutcome {
 struct RpcTask {
     generation: u64,
     discord_app_id: DiscordAppId,
-    game_name: String,
+    game_name: Arc<str>,
     started_at: u64,
     cancel: CancellationToken,
     task: JoinHandle<()>,
@@ -152,10 +153,11 @@ impl RpcPresenceManager {
         let task_cancel = cancel.clone();
         let events_tx = self.events_tx.clone();
         let task_app_id = app_id.clone();
-        let task_game_name = game_name.to_owned();
+        let task_game_name: Arc<str> = Arc::from(game_name);
+        let stored_game_name = Arc::clone(&task_game_name);
         let override_path = discord_ipc_override.map(Path::to_path_buf);
         let set_nonce = next_nonce(&self.nonce_counter);
-        let clear_nonce = next_nonce(&self.nonce_counter);
+        let clear_seq = self.nonce_counter.fetch_add(1, Ordering::Relaxed);
 
         let task = tokio::spawn(async move {
             let connect_res = tokio::select! {
@@ -175,7 +177,7 @@ impl RpcPresenceManager {
                         let _ = events_tx
                             .send(RpcEvent::Failed {
                                 generation,
-                                game_name: task_game_name,
+                                game_name: task_game_name.to_string(),
                                 discord_app_id: task_app_id,
                                 error: err.to_string(),
                             })
@@ -192,7 +194,7 @@ impl RpcPresenceManager {
             let _ = events_tx
                 .send(RpcEvent::Active {
                     generation,
-                    game_name: task_game_name.clone(),
+                    game_name: task_game_name.to_string(),
                     discord_app_id: task_app_id.clone(),
                 })
                 .await;
@@ -203,13 +205,13 @@ impl RpcPresenceManager {
                 "started fallback Discord IPC activity"
             );
 
-            run_rpc_loop(reader, writer, task_cancel.clone(), clear_nonce).await;
+            run_rpc_loop(reader, writer, task_cancel.clone(), clear_seq).await;
 
             if !task_cancel.is_cancelled() {
                 let _ = events_tx
                     .send(RpcEvent::Closed {
                         generation,
-                        game_name: task_game_name,
+                        game_name: task_game_name.to_string(),
                         discord_app_id: task_app_id,
                     })
                     .await;
@@ -219,7 +221,7 @@ impl RpcPresenceManager {
         self.state = RpcState::Connecting(RpcTask {
             generation,
             discord_app_id: app_id.clone(),
-            game_name: game_name.to_owned(),
+            game_name: stored_game_name,
             started_at,
             cancel,
             task,
@@ -270,9 +272,8 @@ impl RpcPresenceManager {
     pub async fn pause_for_sdk_ipc(&mut self) {
         match core::mem::take(&mut self.state) {
             RpcState::Connecting(task) | RpcState::Active(task) => {
-                let discord_app_id = task.discord_app_id.clone();
                 let started_at = task.started_at;
-                stop_task(task).await;
+                let discord_app_id = stop_task(task).await;
                 self.state = RpcState::Paused {
                     discord_app_id,
                     started_at,
@@ -307,15 +308,14 @@ impl RpcPresenceManager {
     }
 
     async fn pause_and_reuse_start(&mut self, app_id: &DiscordAppId) -> u64 {
-        let prev = core::mem::take(&mut self.state);
-        let started_at = match prev {
+        match core::mem::take(&mut self.state) {
             RpcState::Connecting(task) | RpcState::Active(task) => {
                 let ts = if task.discord_app_id == *app_id {
                     task.started_at
                 } else {
                     now_unix_secs()
                 };
-                stop_task(task).await;
+                let _ = stop_task(task).await;
                 ts
             }
             RpcState::Paused {
@@ -323,21 +323,19 @@ impl RpcPresenceManager {
                 started_at,
             } if discord_app_id == *app_id => started_at,
             RpcState::Idle | RpcState::Paused { .. } => now_unix_secs(),
-        };
-        self.state = RpcState::Paused {
-            discord_app_id: app_id.clone(),
-            started_at,
-        };
-        started_at
+        }
     }
 }
 
-fn next_nonce(counter: &AtomicU64) -> String {
-    let seq = counter.fetch_add(1, Ordering::Relaxed);
+fn format_nonce(seq: u64) -> String {
     format!("deck-discord-{seq}")
 }
 
-async fn stop_task(task: RpcTask) {
+fn next_nonce(counter: &AtomicU64) -> String {
+    format_nonce(counter.fetch_add(1, Ordering::Relaxed))
+}
+
+async fn stop_task(task: RpcTask) -> DiscordAppId {
     task.cancel.cancel();
     let _ = tokio::time::timeout(STOP_TIMEOUT, task.task).await;
     info!(
@@ -345,6 +343,7 @@ async fn stop_task(task: RpcTask) {
         discord_app_id = %task.discord_app_id,
         "stopped fallback Discord IPC activity"
     );
+    task.discord_app_id
 }
 
 async fn connect_and_set_activity(
@@ -467,18 +466,15 @@ where
     .context("timed out waiting for Discord IPC SET_ACTIVITY reply")?
 }
 
-async fn run_rpc_loop<R, W>(
-    mut reader: R,
-    mut writer: W,
-    cancel: CancellationToken,
-    clear_nonce: String,
-) where
+async fn run_rpc_loop<R, W>(mut reader: R, mut writer: W, cancel: CancellationToken, clear_seq: u64)
+where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     loop {
         tokio::select! {
             () = cancel.cancelled() => {
+                let clear_nonce = format_nonce(clear_seq);
                 if let Ok(payload) = serde_json::to_vec(&json!({
                     "cmd": "SET_ACTIVITY",
                     "args": {
@@ -567,11 +563,19 @@ fn extract_error_from_value(value: &Value) -> Option<String> {
     Some(msg)
 }
 
-fn format_close_payload(payload: &[u8]) -> String {
-    if payload.is_empty() {
-        return "empty close payload".to_owned();
-    }
-    String::from_utf8_lossy(payload).into_owned()
+fn format_close_payload(payload: &[u8]) -> impl fmt::Display + '_ {
+    fmt::from_fn(move |f| {
+        if payload.is_empty() {
+            return f.write_str("empty close payload");
+        }
+        for chunk in payload.utf8_chunks() {
+            f.write_str(chunk.valid())?;
+            if !chunk.invalid().is_empty() {
+                f.write_str("\u{FFFD}")?;
+            }
+        }
+        Ok(())
+    })
 }
 
 fn now_unix_secs() -> u64 {
@@ -732,5 +736,12 @@ mod tests {
             .await
             .expect("stop should cancel hung connect promptly");
         server.abort();
+    }
+
+    #[test]
+    fn formats_close_payload_for_empty_valid_and_invalid_utf8() {
+        assert_eq!(format_close_payload(b"").to_string(), "empty close payload");
+        assert_eq!(format_close_payload(b"bye").to_string(), "bye");
+        assert_eq!(format_close_payload(b"hi\xff!").to_string(), "hi\u{FFFD}!");
     }
 }
