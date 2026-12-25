@@ -1,4 +1,5 @@
 use core::fmt;
+use core::str::FromStr;
 use std::borrow::Cow;
 use std::path::{
     Component,
@@ -6,10 +7,15 @@ use std::path::{
     PathBuf,
 };
 use std::process::Stdio;
+use std::{
+    env,
+    fs as std_fs,
+};
 
 use anyhow::{
     Context,
     Result,
+    anyhow,
     bail,
 };
 use deck_discord_protocol::fs::is_file_async;
@@ -17,6 +23,7 @@ use deck_discord_protocol::{
     DiscordAppId,
     GameInfo,
 };
+use tokio::fs;
 use tokio::process::{
     Child,
     Command,
@@ -88,6 +95,20 @@ impl RelativeExePath {
     #[must_use]
     pub fn into_path_buf(self) -> PathBuf {
         self.0
+    }
+}
+
+impl AsRef<Path> for RelativeExePath {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl FromStr for RelativeExePath {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse(s)
     }
 }
 
@@ -172,7 +193,7 @@ impl StubManager {
             return Ok(self
                 .active
                 .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("active stub missing"))?
+                .ok_or_else(|| anyhow!("active stub missing"))?
                 .exe_path
                 .as_path());
         }
@@ -185,17 +206,15 @@ impl StubManager {
             .await?;
 
         if let Some(parent) = target_path.parent() {
-            tokio::fs::create_dir_all(parent)
+            fs::create_dir_all(parent)
                 .await
                 .with_context(|| format!("failed to create stub directory {}", parent.display()))?;
         }
 
-        if tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
-            tokio::fs::remove_file(&target_path)
-                .await
-                .with_context(|| {
-                    format!("failed to replace stale stub at {}", target_path.display())
-                })?;
+        if fs::try_exists(&target_path).await.unwrap_or(false) {
+            fs::remove_file(&target_path).await.with_context(|| {
+                format!("failed to replace stale stub at {}", target_path.display())
+            })?;
         }
 
         place_stub_binary(&stub_src, &target_path).await?;
@@ -278,7 +297,7 @@ impl StubManager {
             _ => "deck-discord-stub",
         };
         let current_exe =
-            std::env::current_exe().context("failed to determine current executable path")?;
+            env::current_exe().context("failed to determine current executable path")?;
         if let Some(dir) = current_exe.parent() {
             let candidate = dir.join(bin_name);
             if is_file_async(&candidate).await {
@@ -306,17 +325,14 @@ impl StubManager {
             let target_path = target_root.join(rel_path);
             let manifest_path = steamapps.join(format!("appmanifest_{app_id}.acf"));
 
-            if tokio::fs::try_exists(&target_root).await.unwrap_or(false) {
+            if fs::try_exists(&target_root).await.unwrap_or(false) {
                 warn!(
                     path = %target_root.display(),
                     "real Steam game directory already exists; falling back to isolated stub mode"
                 );
             } else {
-                tokio::fs::create_dir_all(&steamapps).await?;
-                let created_manifest = if tokio::fs::try_exists(&manifest_path)
-                    .await
-                    .unwrap_or(false)
-                {
+                fs::create_dir_all(&steamapps).await?;
+                let created_manifest = if fs::try_exists(&manifest_path).await.unwrap_or(false) {
                     None
                 } else {
                     let manifest = format!(
@@ -324,7 +340,7 @@ impl StubManager {
                         escape_vdf(&game.name),
                         escape_vdf(install_dir),
                     );
-                    tokio::fs::write(&manifest_path, manifest).await?;
+                    fs::write(&manifest_path, manifest).await?;
                     Some(manifest_path)
                 };
                 return Ok((target_path, common, created_manifest));
@@ -358,30 +374,30 @@ pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf> {
 }
 
 async fn place_stub_binary(src: &Path, dst: &Path) -> Result<()> {
-    if tokio::fs::hard_link(src, dst).await.is_ok() {
+    if fs::hard_link(src, dst).await.is_ok() {
         return Ok(());
     }
-    tokio::fs::copy(src, dst)
+    fs::copy(src, dst)
         .await
         .with_context(|| format!("failed to copy stub binary to {}", dst.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o755);
-        tokio::fs::set_permissions(dst, perms).await?;
+        let perms = std_fs::Permissions::from_mode(0o755);
+        fs::set_permissions(dst, perms).await?;
     }
     Ok(())
 }
 
 async fn cleanup_stub_files(exe_path: &Path, created_manifest: Option<&Path>, stop_root: &Path) {
-    if tokio::fs::try_exists(exe_path).await.unwrap_or(false)
-        && let Err(err) = tokio::fs::remove_file(exe_path).await
+    if fs::try_exists(exe_path).await.unwrap_or(false)
+        && let Err(err) = fs::remove_file(exe_path).await
     {
         warn!(error = %err, path = %exe_path.display(), "failed to remove stub binary");
     }
     if let Some(manifest) = created_manifest
-        && tokio::fs::try_exists(manifest).await.unwrap_or(false)
-        && let Err(err) = tokio::fs::remove_file(manifest).await
+        && fs::try_exists(manifest).await.unwrap_or(false)
+        && let Err(err) = fs::remove_file(manifest).await
     {
         warn!(error = %err, path = %manifest.display(), "failed to remove temporary appmanifest");
     }
@@ -394,7 +410,7 @@ async fn prune_empty_parents(file_path: &Path, stop_root: &Path) {
         if dir == stop_root || !dir.starts_with(stop_root) {
             break;
         }
-        if tokio::fs::remove_dir(dir).await.is_err() {
+        if fs::remove_dir(dir).await.is_err() {
             break;
         }
         current = dir.parent();
@@ -403,13 +419,13 @@ async fn prune_empty_parents(file_path: &Path, stop_root: &Path) {
 
 fn cleanup_stub_files_sync(exe_path: &Path, created_manifest: Option<&Path>, stop_root: &Path) {
     if exe_path.exists()
-        && let Err(err) = std::fs::remove_file(exe_path)
+        && let Err(err) = std_fs::remove_file(exe_path)
     {
         warn!(error = %err, path = %exe_path.display(), "failed to remove stub binary");
     }
     if let Some(manifest) = created_manifest
         && manifest.exists()
-        && let Err(err) = std::fs::remove_file(manifest)
+        && let Err(err) = std_fs::remove_file(manifest)
     {
         warn!(error = %err, path = %manifest.display(), "failed to remove temporary appmanifest");
     }
@@ -418,7 +434,7 @@ fn cleanup_stub_files_sync(exe_path: &Path, created_manifest: Option<&Path>, sto
         if dir == stop_root || !dir.starts_with(stop_root) {
             break;
         }
-        if std::fs::remove_dir(dir).is_err() {
+        if std_fs::remove_dir(dir).is_err() {
             break;
         }
         current = dir.parent();
@@ -444,6 +460,9 @@ fn escape_vdf(raw: &str) -> impl fmt::Display + '_ {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use core::time::Duration;
+
     use super::*;
 
     #[test]
@@ -529,7 +548,7 @@ mod tests {
             if !cmdline.is_empty() {
                 break;
             }
-            tokio::time::sleep(core::time::Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let cmdline_str = String::from_utf8_lossy(&cmdline);
         assert!(cmdline_str.contains("testdir/testgame.exe"));

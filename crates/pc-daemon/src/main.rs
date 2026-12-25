@@ -3,7 +3,10 @@ use std::path::{
     PathBuf,
 };
 
-use anyhow::Result;
+use anyhow::{
+    Context,
+    Result,
+};
 use clap::{
     Parser,
     Subcommand,
@@ -22,6 +25,7 @@ use deck_discord_pc::detectable::DetectableDb;
 use deck_discord_pc::runtime::run_daemon;
 use deck_discord_pc::tray::format_pin;
 use deck_discord_protocol::auth;
+use tokio::runtime::Builder;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -95,8 +99,7 @@ enum ConfigAction {
     ResetToken,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
@@ -109,14 +112,35 @@ async fn main() -> Result<()> {
         Some(path) => path,
         None => PcConfig::default_config_path()?,
     };
-    let runtime_dir = PcConfig::default_runtime_dir()?;
-
-    match cli.command.unwrap_or(Commands::Run {
+    let command = cli.command.unwrap_or(Commands::Run {
         pair: false,
         no_tray: false,
-    }) {
+    });
+
+    match command {
+        Commands::Autostart { action } => return handle_autostart(action),
+        Commands::Config {
+            action: ConfigAction::Path,
+        } => {
+            println!("{}", config_path.display());
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let runtime = Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to initialize async runtime")?;
+    runtime.block_on(run_async_command(command, &config_path))
+}
+
+async fn run_async_command(command: Commands, config_path: &Path) -> Result<()> {
+    let runtime_dir = PcConfig::default_runtime_dir()?;
+
+    match command {
         Commands::Run { pair, no_tray } => {
-            run_daemon(&config_path, &runtime_dir, pair, no_tray).await
+            run_daemon(config_path, &runtime_dir, pair, no_tray).await
         }
         Commands::Pair { minutes } => {
             let reply = send_command(&runtime_dir, &ControlCommand::Pair { minutes }).await?;
@@ -132,7 +156,6 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Commands::Autostart { action } => handle_autostart(action),
         Commands::RefreshDb => match send_command(&runtime_dir, &ControlCommand::RefreshDb).await {
             Ok(ControlReply::DbRefreshed { count }) => {
                 println!("Refreshed Discord detectable DB ({count} entries).");
@@ -161,7 +184,8 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Commands::Config { action } => handle_config(&config_path, action).await,
+        Commands::Config { action } => handle_config(config_path, action).await,
+        Commands::Autostart { .. } => Ok(()),
     }
 }
 

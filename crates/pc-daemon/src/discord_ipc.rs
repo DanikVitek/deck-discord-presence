@@ -1,5 +1,7 @@
 #[cfg(unix)]
 use core::fmt::NumBuffer;
+#[cfg(unix)]
+use std::env;
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -12,6 +14,8 @@ use tokio::io::{
     AsyncRead,
     AsyncWrite,
 };
+#[cfg(unix)]
+use tokio::net::UnixStream;
 
 /// Platform-native connection to the PC Discord client's local IPC endpoint.
 #[derive(Debug)]
@@ -20,7 +24,7 @@ pub struct LocalDiscordIpc {
 }
 
 #[cfg(unix)]
-type IpcStream = tokio::net::UnixStream;
+type IpcStream = UnixStream;
 #[cfg(windows)]
 type IpcStream = tokio::net::windows::named_pipe::NamedPipeClient;
 
@@ -39,30 +43,50 @@ const WINDOWS_PIPE_NAMES: [&str; 10] = [
 ];
 
 impl LocalDiscordIpc {
+    /// Connects asynchronously to the platform-native local Discord IPC endpoint.
+    pub async fn connect(override_path: Option<&Path>) -> Result<Self> {
+        cfg_select! {
+            unix => Self::connect_unix(override_path).await,
+            windows => {{
+                let override_owned = override_path.map(Path::to_path_buf);
+                tokio::task::spawn_blocking(move || {
+                    Self::connect_windows(override_owned.as_deref())
+                })
+                .await
+                .map_err(|err| anyhow::anyhow!("Discord IPC connect task failed: {err}"))?
+            }}
+            _ => {{
+                let _ = override_path;
+                bail!("local Discord IPC is not supported on this operating system");
+            }}
+        }
+    }
+
     /// Connects asynchronously to the local Discord Unix domain socket.
     #[cfg(unix)]
     pub async fn connect_unix(override_path: Option<&Path>) -> Result<Self> {
         if let Some(custom) = override_path {
-            if let Ok(stream) = tokio::net::UnixStream::connect(custom).await {
+            if let Ok(stream) = UnixStream::connect(custom).await {
                 return Ok(Self { stream });
             }
             bail!("could not connect to local Discord IPC socket (is Discord running on this PC?)")
         }
 
         let mut bases = Vec::with_capacity(5);
-        if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR")
-            && !runtime.is_empty()
-        {
-            bases.push(PathBuf::from(runtime));
-        }
-        for var in ["TMPDIR", "TMP", "TEMP"] {
-            if let Ok(val) = std::env::var(var)
+        for var in ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"] {
+            if let Ok(val) = env::var(var)
                 && !val.is_empty()
             {
-                bases.push(PathBuf::from(val));
+                let dir = PathBuf::from(val);
+                if !bases.contains(&dir) {
+                    bases.push(dir);
+                }
             }
         }
-        bases.push(PathBuf::from("/tmp"));
+        let tmp = PathBuf::from("/tmp");
+        if !bases.contains(&tmp) {
+            bases.push(tmp);
+        }
 
         let mut candidate = PathBuf::new();
         let mut num_buf = NumBuffer::new();
@@ -82,7 +106,7 @@ impl LocalDiscordIpc {
                     let mut os = candidate.into_os_string();
                     os.push(idx.format_into(&mut num_buf));
                     candidate = PathBuf::from(os);
-                    if let Ok(stream) = tokio::net::UnixStream::connect(&candidate).await {
+                    if let Ok(stream) = UnixStream::connect(&candidate).await {
                         return Ok(Self { stream });
                     }
                 }

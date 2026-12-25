@@ -21,7 +21,8 @@ parking_lot.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process", "fs", "signal"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "net", "io-util", "time", "sync", "process", "fs", "signal"] }
 tokio-util.workspace = true
 toml.workspace = true
 tracing.workspace = true

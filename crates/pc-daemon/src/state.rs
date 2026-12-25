@@ -1,3 +1,4 @@
+use core::fmt;
 use core::sync::atomic::{
     AtomicU64,
     Ordering,
@@ -19,10 +20,25 @@ use serde::{
     Deserialize,
     Serialize,
 };
+use thiserror::Error;
 use tokio::sync::watch;
 
 /// Maximum consecutive failed PIN attempts before closing a pairing window.
 pub const MAX_PAIRING_ATTEMPTS: u32 = 5;
+
+/// Errors returned by [`DaemonState::verify_pairing_pin`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum PairingError {
+    /// No active pairing window is open or the previous window expired.
+    #[error("pairing window is not open on the PC")]
+    NotOpen,
+    /// Submitted PIN did not match the active pairing PIN.
+    #[error("invalid pairing PIN")]
+    InvalidPin,
+    /// Pairing window was closed after reaching [`MAX_PAIRING_ATTEMPTS`].
+    #[error("too many failed PIN attempts; pairing window closed")]
+    TooManyAttempts,
+}
 
 /// PC daemon identity and current pairing window status for discovery and handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,11 +101,20 @@ impl StatusSnapshot {
     }
 }
 
-#[derive(Debug)]
 struct PairingWindow {
     pin: String,
     expires_at: Instant,
     failed_attempts: u32,
+}
+
+impl fmt::Debug for PairingWindow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairingWindow")
+            .field("pin", &"[redacted]")
+            .field("expires_at", &self.expires_at)
+            .field("failed_attempts", &self.failed_attempts)
+            .finish()
+    }
 }
 
 /// Thread-safe shared state coordinating the TCP server, discovery, control socket, and tray.
@@ -200,8 +225,9 @@ impl DaemonState {
 
     /// Marks the single active Steam Deck session as connected.
     ///
-    /// Preserves any warm `deck_game_name` and `presence` carried over across a reconnect while
-    /// resetting `ipc_active_channels` to `0`.
+    /// Preserves any warm [`DeckSessionSnapshot::deck_game_name`] and
+    /// [`DeckSessionSnapshot::presence`] carried over across a reconnect while resetting
+    /// [`DeckSessionSnapshot::ipc_active_channels`] to `0`.
     pub fn set_deck_connected(&self, deck_name: String) {
         self.update_snapshot(|s| {
             if let Some(ref mut session) = s.deck_session {
@@ -258,13 +284,14 @@ impl DaemonState {
         });
         self.tx
             .send_if_modified(|snap| sync_pairing_fields(&mut pairing, &mut snap.pairing));
+        drop(pairing);
         pin
     }
 
     /// Verifies a pairing PIN against the active window, enforcing rate limits.
-    pub fn verify_pairing_pin(&self, candidate: &str) -> Result<AuthToken, &'static str> {
+    pub fn verify_pairing_pin(&self, candidate: &str) -> Result<AuthToken, PairingError> {
         let mut pairing = self.pairing.lock();
-        let mut result = Err("pairing window is not open on the PC");
+        let mut result = Err(PairingError::NotOpen);
         self.tx.send_if_modified(|snap| {
             let mut changed = sync_pairing_fields(&mut pairing, &mut snap.pairing);
             let Some(ref mut window) = *pairing else {
@@ -278,14 +305,15 @@ impl DaemonState {
                 window.failed_attempts += 1;
                 if window.failed_attempts >= MAX_PAIRING_ATTEMPTS {
                     *pairing = None;
-                    result = Err("too many failed PIN attempts; pairing window closed");
+                    result = Err(PairingError::TooManyAttempts);
                     changed |= sync_pairing_fields(&mut pairing, &mut snap.pairing);
                 } else {
-                    result = Err("invalid pairing PIN");
+                    result = Err(PairingError::InvalidPin);
                 }
             }
             changed
         });
+        drop(pairing);
         result
     }
 
@@ -342,16 +370,25 @@ mod tests {
             10,
             false,
         );
-        assert!(state.verify_pairing_pin("123456").is_err());
+        assert_eq!(
+            state.verify_pairing_pin("123456"),
+            Err(PairingError::NotOpen)
+        );
 
         let pin = state.open_pairing_window(Duration::from_secs(60));
         let wrong = if pin == "000000" { "111111" } else { "000000" };
         for _ in 0..(MAX_PAIRING_ATTEMPTS - 1) {
-            assert_eq!(state.verify_pairing_pin(wrong), Err("invalid pairing PIN"));
+            assert_eq!(
+                state.verify_pairing_pin(wrong),
+                Err(PairingError::InvalidPin)
+            );
         }
-        assert!(state.verify_pairing_pin(wrong).is_err());
+        assert_eq!(
+            state.verify_pairing_pin(wrong),
+            Err(PairingError::TooManyAttempts)
+        );
         // Window should now be closed even with the right PIN.
-        assert!(state.verify_pairing_pin(&pin).is_err());
+        assert_eq!(state.verify_pairing_pin(&pin), Err(PairingError::NotOpen));
 
         let pin2 = state.open_pairing_window(Duration::from_secs(60));
         assert_eq!(state.verify_pairing_pin(&pin2), Ok(AuthToken::from("tok")));

@@ -1,10 +1,10 @@
-use core::fmt;
-use core::sync::atomic::{
-    AtomicU64,
-    Ordering,
-};
 use core::time::Duration;
+use core::{
+    fmt,
+    mem,
+};
 use std::path::Path;
+use std::process;
 use std::sync::Arc;
 use std::time::{
     SystemTime,
@@ -17,10 +17,8 @@ use anyhow::{
     bail,
 };
 use deck_discord_protocol::DiscordAppId;
-use serde_json::{
-    Value,
-    json,
-};
+use serde::Serialize;
+use serde_json::Value;
 use tokio::io::{
     AsyncRead,
     AsyncReadExt,
@@ -29,6 +27,7 @@ use tokio::io::{
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio::time;
 use tokio_util::sync::CancellationToken;
 use tracing::{
     debug,
@@ -36,6 +35,7 @@ use tracing::{
 };
 
 use crate::discord_ipc::LocalDiscordIpc;
+use crate::err_chain;
 
 const OP_HANDSHAKE: u32 = 0;
 const OP_FRAME: u32 = 1;
@@ -104,7 +104,7 @@ pub struct RpcPresenceManager {
     state: RpcState,
     events_tx: mpsc::Sender<RpcEvent>,
     next_generation: u64,
-    nonce_counter: Arc<AtomicU64>,
+    next_nonce_seq: u64,
 }
 
 impl RpcPresenceManager {
@@ -116,7 +116,7 @@ impl RpcPresenceManager {
             state: RpcState::Idle,
             events_tx,
             next_generation: 1,
-            nonce_counter: Arc::new(AtomicU64::new(1)),
+            next_nonce_seq: 1,
         };
         (manager, events_rx)
     }
@@ -156,8 +156,8 @@ impl RpcPresenceManager {
         let task_game_name: Arc<str> = Arc::from(game_name);
         let stored_game_name = Arc::clone(&task_game_name);
         let override_path = discord_ipc_override.map(Path::to_path_buf);
-        let set_nonce = next_nonce(&self.nonce_counter);
-        let clear_seq = self.nonce_counter.fetch_add(1, Ordering::Relaxed);
+        let set_nonce = format_nonce(self.alloc_nonce_seq());
+        let clear_seq = self.alloc_nonce_seq();
 
         let task = tokio::spawn(async move {
             let connect_res = tokio::select! {
@@ -179,7 +179,7 @@ impl RpcPresenceManager {
                                 generation,
                                 game_name: task_game_name.to_string(),
                                 discord_app_id: task_app_id,
-                                error: err.to_string(),
+                                error: format!("{err:#}"),
                             })
                             .await;
                     }
@@ -236,7 +236,7 @@ impl RpcPresenceManager {
         match event {
             RpcEvent::Active { generation, .. } => {
                 if matches!(self.state, RpcState::Connecting(ref t) if t.generation == *generation)
-                    && let RpcState::Connecting(task) = core::mem::take(&mut self.state)
+                    && let RpcState::Connecting(task) = mem::take(&mut self.state)
                 {
                     self.state = RpcState::Active(task);
                     return true;
@@ -253,7 +253,7 @@ impl RpcPresenceManager {
                 if !matches {
                     return false;
                 }
-                let prev = core::mem::take(&mut self.state);
+                let prev = mem::take(&mut self.state);
                 if let RpcState::Connecting(task) | RpcState::Active(task) = prev {
                     self.state = RpcState::Paused {
                         discord_app_id: task.discord_app_id,
@@ -270,7 +270,7 @@ impl RpcPresenceManager {
     /// Keeps the original start timestamp intact so elapsed time stays continuous if fallback
     /// resumes.
     pub async fn pause_for_sdk_ipc(&mut self) {
-        match core::mem::take(&mut self.state) {
+        match mem::take(&mut self.state) {
             RpcState::Connecting(task) | RpcState::Active(task) => {
                 let started_at = task.started_at;
                 let discord_app_id = stop_task(task).await;
@@ -300,15 +300,19 @@ impl RpcPresenceManager {
 
     /// Stops any active or connecting fallback RPC task and forgets the start timestamp.
     pub async fn stop(&mut self) {
-        if let RpcState::Connecting(task) | RpcState::Active(task) =
-            core::mem::take(&mut self.state)
-        {
+        if let RpcState::Connecting(task) | RpcState::Active(task) = mem::take(&mut self.state) {
             stop_task(task).await;
         }
     }
 
+    const fn alloc_nonce_seq(&mut self) -> u64 {
+        let seq = self.next_nonce_seq;
+        self.next_nonce_seq = self.next_nonce_seq.wrapping_add(1);
+        seq
+    }
+
     async fn pause_and_reuse_start(&mut self, app_id: &DiscordAppId) -> u64 {
-        match core::mem::take(&mut self.state) {
+        match mem::take(&mut self.state) {
             RpcState::Connecting(task) | RpcState::Active(task) => {
                 let ts = if task.discord_app_id == *app_id {
                     task.started_at
@@ -327,17 +331,43 @@ impl RpcPresenceManager {
     }
 }
 
+#[derive(Serialize)]
+struct HandshakePayload<'a> {
+    v: u32,
+    client_id: &'a str,
+}
+
+#[derive(Serialize)]
+struct ActivityTimestamps {
+    start: u64,
+}
+
+#[derive(Serialize)]
+struct ActivityPayload {
+    timestamps: ActivityTimestamps,
+}
+
+#[derive(Serialize)]
+struct SetActivityArgs {
+    pid: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    activity: Option<ActivityPayload>,
+}
+
+#[derive(Serialize)]
+struct SetActivityRequest<'a> {
+    cmd: &'static str,
+    args: SetActivityArgs,
+    nonce: &'a str,
+}
+
 fn format_nonce(seq: u64) -> String {
     format!("deck-discord-{seq}")
 }
 
-fn next_nonce(counter: &AtomicU64) -> String {
-    format_nonce(counter.fetch_add(1, Ordering::Relaxed))
-}
-
 async fn stop_task(task: RpcTask) -> DiscordAppId {
     task.cancel.cancel();
-    let _ = tokio::time::timeout(STOP_TIMEOUT, task.task).await;
+    let _ = time::timeout(STOP_TIMEOUT, task.task).await;
     info!(
         game = %task.game_name,
         discord_app_id = %task.discord_app_id,
@@ -355,22 +385,15 @@ async fn connect_and_set_activity(
     impl AsyncRead + Unpin + Send + 'static,
     impl AsyncWrite + Unpin + Send + 'static,
 )> {
-    let ipc = cfg_select! {
-        unix => LocalDiscordIpc::connect_unix(discord_ipc_override).await?,
-        windows => LocalDiscordIpc::connect_windows(discord_ipc_override)?,
-        _ => {{
-            let _ = discord_ipc_override;
-            bail!("local Discord IPC is not supported on this operating system");
-        }}
-    };
+    let ipc = LocalDiscordIpc::connect(discord_ipc_override).await?;
     let (mut reader, mut writer) = ipc.into_split();
 
-    let handshake_payload = serde_json::to_vec(&json!({
-        "v": 1,
-        "client_id": app_id.as_str(),
-    }))
+    let handshake_payload = serde_json::to_vec(&HandshakePayload {
+        v: 1,
+        client_id: app_id.as_str(),
+    })
     .context("failed to encode Discord IPC handshake")?;
-    tokio::time::timeout(
+    time::timeout(
         RPC_IO_TIMEOUT,
         write_ipc_packet(&mut writer, OP_HANDSHAKE, &handshake_payload),
     )
@@ -379,20 +402,18 @@ async fn connect_and_set_activity(
 
     await_handshake_ready(&mut reader, &mut writer).await?;
 
-    let set_payload = serde_json::to_vec(&json!({
-        "cmd": "SET_ACTIVITY",
-        "args": {
-            "pid": std::process::id(),
-            "activity": {
-                "timestamps": {
-                    "start": started_at,
-                },
-            },
+    let set_payload = serde_json::to_vec(&SetActivityRequest {
+        cmd: "SET_ACTIVITY",
+        args: SetActivityArgs {
+            pid: process::id(),
+            activity: Some(ActivityPayload {
+                timestamps: ActivityTimestamps { start: started_at },
+            }),
         },
-        "nonce": set_nonce,
-    }))
+        nonce: set_nonce,
+    })
     .context("failed to encode Discord IPC SET_ACTIVITY")?;
-    tokio::time::timeout(
+    time::timeout(
         RPC_IO_TIMEOUT,
         write_ipc_packet(&mut writer, OP_FRAME, &set_payload),
     )
@@ -408,7 +429,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    tokio::time::timeout(RPC_IO_TIMEOUT, async {
+    time::timeout(RPC_IO_TIMEOUT, async {
         loop {
             let (opcode, payload) = read_ipc_packet(reader).await?;
             match opcode {
@@ -437,7 +458,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    tokio::time::timeout(RPC_IO_TIMEOUT, async {
+    time::timeout(RPC_IO_TIMEOUT, async {
         loop {
             let (opcode, payload) = read_ipc_packet(reader).await?;
             match opcode {
@@ -475,14 +496,15 @@ where
         tokio::select! {
             () = cancel.cancelled() => {
                 let clear_nonce = format_nonce(clear_seq);
-                if let Ok(payload) = serde_json::to_vec(&json!({
-                    "cmd": "SET_ACTIVITY",
-                    "args": {
-                        "pid": std::process::id(),
+                if let Ok(payload) = serde_json::to_vec(&SetActivityRequest {
+                    cmd: "SET_ACTIVITY",
+                    args: SetActivityArgs {
+                        pid: process::id(),
+                        activity: None,
                     },
-                    "nonce": clear_nonce,
-                })) {
-                    let _ = tokio::time::timeout(
+                    nonce: &clear_nonce,
+                }) {
+                    let _ = time::timeout(
                         STOP_TIMEOUT,
                         write_ipc_packet(&mut writer, OP_FRAME, &payload),
                     )
@@ -506,7 +528,7 @@ where
                     },
                     Ok(_) => {},
                     Err(err) => {
-                        debug!(error = %err, "Discord IPC fallback RPC reader exited");
+                        debug!(error = %err_chain(&err), "Discord IPC fallback RPC reader exited");
                         break;
                     },
                 }
@@ -535,8 +557,11 @@ where
 {
     let mut header = [0_u8; 8];
     reader.read_exact(&mut header).await?;
-    let opcode = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
-    let raw_len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    let [opcode_bytes, len_bytes] = header.as_chunks::<4>().0 else {
+        unreachable!("8-byte array always splits into two 4-byte chunks");
+    };
+    let opcode = u32::from_le_bytes(*opcode_bytes);
+    let raw_len = u32::from_le_bytes(*len_bytes);
     let len = usize::try_from(raw_len).context("Discord IPC frame length overflows usize")?;
     if len > MAX_RPC_FRAME_LEN {
         bail!("Discord IPC frame exceeds maximum size ({len} > {MAX_RPC_FRAME_LEN})");
@@ -586,8 +611,12 @@ fn now_unix_secs() -> u64 {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use core::sync::atomic::AtomicUsize;
+    use core::sync::atomic::{
+        AtomicUsize,
+        Ordering,
+    };
 
+    use serde_json::json;
     use tokio::net::UnixListener;
 
     use super::*;

@@ -1,5 +1,9 @@
 use core::net::SocketAddr;
 use core::time::Duration;
+use core::{
+    future,
+    mem,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -8,6 +12,7 @@ use anyhow::{
     Context,
     Result,
 };
+use deck_discord_protocol::text::AsciiCaseInsensitiveKey;
 use deck_discord_protocol::{
     ChannelId,
     ClientMessage,
@@ -18,6 +23,7 @@ use deck_discord_protocol::{
     PROTOCOL_VERSION,
     PcPresenceState,
     PcStatusSnapshot,
+    ProtocolError,
     ServerMessage,
     auth,
     write_frame,
@@ -25,7 +31,9 @@ use deck_discord_protocol::{
 use hashbrown::HashMap;
 use parking_lot::RwLock;
 use tokio::io::{
+    AsyncRead,
     AsyncReadExt,
+    AsyncWrite,
     AsyncWriteExt,
 };
 use tokio::net::TcpListener;
@@ -37,6 +45,11 @@ use tokio::sync::{
     Semaphore,
     mpsc,
 };
+use tokio::task::{
+    JoinHandle,
+    JoinSet,
+};
+use tokio::time;
 use tokio_util::sync::CancellationToken;
 use tracing::{
     debug,
@@ -50,6 +63,7 @@ use crate::detectable::{
     PresenceStrategy,
 };
 use crate::discord_ipc::LocalDiscordIpc;
+use crate::err_chain;
 use crate::rpc_presence::{
     EnsureOutcome,
     RpcEvent,
@@ -67,7 +81,7 @@ const MAX_PENDING_HANDSHAKES: usize = 8;
 pub struct ServerContext {
     pub state: Arc<DaemonState>,
     pub db: Arc<RwLock<DetectableDb>>,
-    pub custom_mappings: HashMap<String, CustomGameMapping>,
+    pub custom_mappings: HashMap<AsciiCaseInsensitiveKey, CustomGameMapping>,
     pub discord_ipc_override: Option<PathBuf>,
     pub heartbeat_timeout: Duration,
     pub cache_dir: PathBuf,
@@ -84,10 +98,11 @@ struct ActiveConnection {
     frame_reader: FrameReader<OwnedReadHalf>,
     out_tx: mpsc::Sender<Frame>,
     ipc_channels: HashMap<ChannelId, mpsc::Sender<Vec<u8>>>,
+    ipc_tasks: JoinSet<()>,
     ipc_closed_tx: mpsc::Sender<ChannelId>,
     ipc_closed_rx: mpsc::Receiver<ChannelId>,
     cancel: CancellationToken,
-    writer_task: tokio::task::JoinHandle<()>,
+    writer_task: JoinHandle<()>,
 }
 
 impl ActiveConnection {
@@ -117,6 +132,7 @@ impl ActiveConnection {
             frame_reader,
             out_tx,
             ipc_channels: HashMap::new(),
+            ipc_tasks: JoinSet::new(),
             ipc_closed_tx,
             ipc_closed_rx,
             cancel,
@@ -124,11 +140,13 @@ impl ActiveConnection {
         }
     }
 
-    fn shutdown(mut self) {
+    async fn shutdown(mut self) {
         self.cancel.cancel();
         self.ipc_channels.clear();
         drop(self.out_tx);
         self.writer_task.abort();
+        let _ = self.writer_task.await;
+        while self.ipc_tasks.join_next().await.is_some() {}
     }
 }
 
@@ -160,9 +178,11 @@ pub async fn run_tcp_listener(
     let accept_shutdown = shutdown.child_token();
 
     let accept_task = tokio::spawn(async move {
+        let mut handshakes = JoinSet::new();
         loop {
             tokio::select! {
                 () = accept_shutdown.cancelled() => break,
+                Some(_) = handshakes.join_next(), if !handshakes.is_empty() => {},
                 accepted = listener.accept() => {
                     let (stream, peer) = match accepted {
                         Ok(item) => item,
@@ -178,11 +198,16 @@ pub async fn run_tcp_listener(
                     let _ = stream.set_nodelay(true);
                     let hs_ctx = Arc::clone(&accept_ctx);
                     let hs_auth_tx = auth_tx.clone();
-                    tokio::spawn(async move {
+                    let hs_cancel = accept_shutdown.child_token();
+                    handshakes.spawn(async move {
                         let _permit = permit;
                         let (reader, mut writer) = stream.into_split();
                         let mut frame_reader = FrameReader::new(reader);
-                        match authenticate_connection(&mut frame_reader, &mut writer, peer, &hs_ctx).await {
+                        let res = tokio::select! {
+                            () = hs_cancel.cancelled() => return,
+                            res = authenticate_connection(&mut frame_reader, &mut writer, peer, &hs_ctx) => res,
+                        };
+                        match res {
                             Ok(Some(device_name)) => {
                                 let session = AuthenticatedSession {
                                     frame_reader,
@@ -196,13 +221,15 @@ pub async fn run_tcp_listener(
                             }
                             Ok(None) => {}
                             Err(err) => {
-                                debug!(%peer, error = %err, "handshake failed");
+                                debug!(%peer, error = %err_chain(&err), "handshake failed");
                             }
                         }
                     });
                 },
             }
         }
+        handshakes.abort_all();
+        while handshakes.join_next().await.is_some() {}
     });
 
     let (rpc_presence, rpc_events_rx) = RpcPresenceManager::new();
@@ -227,8 +254,8 @@ async fn authenticate_connection<R, W>(
     ctx: &ServerContext,
 ) -> Result<Option<String>>
 where
-    R: tokio::io::AsyncRead + Unpin,
-    W: tokio::io::AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
 {
     let id = ctx.state.identity_and_pairing();
     let nonce_hex = auth::generate_nonce_hex();
@@ -244,7 +271,7 @@ where
     write_frame(writer, &Frame::server_message(&hello)?).await?;
 
     // Expect PairRequest or AuthResponse within 15 seconds.
-    let first_frame = tokio::time::timeout(Duration::from_secs(15), frame_reader.read_frame())
+    let first_frame = time::timeout(Duration::from_secs(15), frame_reader.read_frame())
         .await
         .context("handshake timed out")??;
     let Some(Frame::Control(raw)) = first_frame else {
@@ -261,9 +288,9 @@ where
                     write_frame(writer, &Frame::server_message(&reply)?).await?;
                 }
                 Err(reason) => {
-                    warn!(%peer, device = %device_name, reason, "pairing rejected");
+                    warn!(%peer, device = %device_name, %reason, "pairing rejected");
                     let reply = ServerMessage::PairRejected {
-                        error: reason.to_owned(),
+                        error: reason.to_string(),
                     };
                     write_frame(writer, &Frame::server_message(&reply)?).await?;
                 }
@@ -323,10 +350,14 @@ impl SessionState {
         }
     }
 
-    fn replace_connection(&mut self, session: AuthenticatedSession, shutdown: &CancellationToken) {
+    async fn replace_connection(
+        &mut self,
+        session: AuthenticatedSession,
+        shutdown: &CancellationToken,
+    ) {
         if let Some(prev) = self.active_conn.take() {
             info!("superseding previous Steam Deck session");
-            prev.shutdown();
+            prev.shutdown().await;
         }
         info!(peer = %session.peer, device = %session.device_name, "Steam Deck authenticated");
         self.active_conn = Some(ActiveConnection::from_authenticated(
@@ -342,7 +373,7 @@ impl SessionState {
 
     async fn drop_connection(&mut self) {
         if let Some(conn) = self.active_conn.take() {
-            conn.shutdown();
+            conn.shutdown().await;
         }
         self.stop_presence().await;
         self.last_heartbeat = None;
@@ -407,7 +438,7 @@ impl SessionState {
                             stub_path: path.display().to_string(),
                         }),
                         Err(err) => {
-                            warn!(error = %err, game = %matched_game.name, "failed to launch stub process");
+                            warn!(error = %err_chain(&err), game = %matched_game.name, "failed to launch stub process");
                             Some(PcPresenceState::LaunchFailed {
                                 game_name: matched_game.name,
                                 discord_app_id: target.discord_app_id,
@@ -561,11 +592,10 @@ impl SessionState {
 
     async fn handle_frame(&mut self, frame: Frame) {
         match frame {
-            Frame::Control(data) => {
-                if let Ok(msg) = serde_json::from_slice::<ClientMessage>(&data) {
-                    self.handle_control_message(msg).await;
-                }
-            }
+            Frame::Control(data) => match serde_json::from_slice::<ClientMessage>(&data) {
+                Ok(msg) => self.handle_control_message(msg).await,
+                Err(err) => debug!(error = %err, "ignoring malformed control message"),
+            },
             Frame::IpcOpen(channel) => self.handle_ipc_open(channel).await,
             Frame::IpcData { channel, payload } => self.handle_ipc_data(channel, payload).await,
             Frame::IpcClose(channel) => self.remove_ipc_channel(channel).await,
@@ -593,7 +623,7 @@ impl SessionState {
                     DetectableDb::refresh_shared(&self.ctx.cache_dir, &self.ctx.db, &self.ctx.state)
                         .await
                 {
-                    warn!(error = %err, "failed refreshing Discord detectable DB");
+                    warn!(error = %err_chain(&err), "failed refreshing Discord detectable DB");
                 }
                 self.push_status_if_changed(true);
             }
@@ -609,10 +639,11 @@ impl SessionState {
     }
 
     async fn handle_ipc_open(&mut self, channel: ChannelId) {
-        let (out_tx, ipc_closed_tx, child_cancel) = {
-            let Some(ref conn) = self.active_conn else {
+        let count = {
+            let Some(ref mut conn) = self.active_conn else {
                 return;
             };
+            while conn.ipc_tasks.try_join_next().is_some() {}
             if conn.ipc_channels.len() >= MAX_IPC_CHANNELS
                 || conn.ipc_channels.contains_key(&channel)
             {
@@ -620,39 +651,20 @@ impl SessionState {
                 let _ = conn.out_tx.try_send(Frame::IpcClose(channel));
                 return;
             }
-            (
-                conn.out_tx.clone(),
-                conn.ipc_closed_tx.clone(),
-                conn.cancel.child_token(),
-            )
-        };
-
-        let override_path = self.ctx.discord_ipc_override.as_deref();
-        let connect_res = cfg_select! {
-            unix => LocalDiscordIpc::connect_unix(override_path).await,
-            windows => LocalDiscordIpc::connect_windows(override_path),
-            _ => {{
-                let _ = override_path;
-                Err(anyhow::anyhow!(
-                    "local Discord IPC is not supported on this operating system"
-                ))
-            }}
-        };
-        let ipc = match connect_res {
-            Ok(conn) => conn,
-            Err(err) => {
-                warn!(%channel, error = %err, "Discord IPC connect failed");
-                let _ = out_tx.try_send(Frame::IpcClose(channel));
-                return;
-            }
-        };
-
-        let tx = spawn_ipc_bridge(channel, ipc, out_tx, ipc_closed_tx, child_cancel);
-        let count = {
-            let Some(ref mut conn) = self.active_conn else {
-                return;
-            };
-            conn.ipc_channels.insert(channel, tx);
+            let (to_ipc_tx, to_ipc_rx) = mpsc::channel::<Vec<u8>>(64);
+            let out_tx = conn.out_tx.clone();
+            let ipc_closed_tx = conn.ipc_closed_tx.clone();
+            let child_cancel = conn.cancel.child_token();
+            let override_path = self.ctx.discord_ipc_override.clone();
+            conn.ipc_tasks.spawn(run_ipc_bridge(
+                channel,
+                override_path,
+                to_ipc_rx,
+                out_tx,
+                ipc_closed_tx,
+                child_cancel,
+            ));
+            conn.ipc_channels.insert(channel, to_ipc_tx);
             u32::try_from(conn.ipc_channels.len()).unwrap_or(u32::MAX)
         };
         self.rpc_presence.pause_for_sdk_ipc().await;
@@ -661,7 +673,7 @@ impl SessionState {
             if let PcPresenceState::RpcFallback {
                 game_name,
                 discord_app_id,
-            } = core::mem::take(&mut s.presence)
+            } = mem::take(&mut s.presence)
             {
                 s.presence = PcPresenceState::PausedForSdkIpc {
                     game_name,
@@ -729,7 +741,7 @@ enum LoopAction {
     Rpc(Option<RpcEvent>),
     Watchdog,
     IpcClosed(Option<ChannelId>),
-    Incoming(Result<Option<Frame>, deck_discord_protocol::ProtocolError>),
+    Incoming(Result<Option<Frame>, ProtocolError>),
 }
 
 async fn run_session_loop(
@@ -741,8 +753,8 @@ async fn run_session_loop(
     shutdown: CancellationToken,
 ) {
     let mut session = SessionState::new(ctx, stub_manager, rpc_presence);
-    let mut watchdog = tokio::time::interval(Duration::from_secs(2));
-    watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut watchdog = time::interval(Duration::from_secs(2));
+    watchdog.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
     loop {
         let (closed_fut, read_fut) = match session.active_conn.as_mut() {
@@ -761,19 +773,19 @@ async fn run_session_loop(
             closed_ch = async {
                 match closed_rx.as_deref_mut() {
                     Some(rx) => rx.recv().await,
-                    None => core::future::pending().await,
+                    None => future::pending().await,
                 }
             } => LoopAction::IpcClosed(closed_ch),
             incoming = async {
                 match frame_reader.as_deref_mut() {
                     Some(reader) => reader.read_frame().await,
-                    None => core::future::pending().await,
+                    None => future::pending().await,
                 }
             } => LoopAction::Incoming(incoming),
         };
 
         match action {
-            LoopAction::Auth(Some(next)) => session.replace_connection(next, &shutdown),
+            LoopAction::Auth(Some(next)) => session.replace_connection(next, &shutdown).await,
             LoopAction::Shutdown | LoopAction::Auth(None) => break,
             LoopAction::Rpc(Some(ev)) => session.handle_rpc_event(ev),
             LoopAction::Rpc(None) | LoopAction::IpcClosed(None) => {}
@@ -791,66 +803,79 @@ async fn run_session_loop(
             }
             LoopAction::IpcClosed(Some(channel)) => session.remove_ipc_channel(channel).await,
             LoopAction::Incoming(Ok(Some(frame))) => session.handle_frame(frame).await,
-            LoopAction::Incoming(Ok(None) | Err(_)) => {
+            LoopAction::Incoming(Ok(None)) => {
                 debug!("active Steam Deck session closed");
+                session.drop_connection().await;
+            }
+            LoopAction::Incoming(Err(err)) => {
+                debug!(error = %err, "active Steam Deck session closed with protocol error");
                 session.drop_connection().await;
             }
         }
     }
 
     if let Some(conn) = session.active_conn.take() {
-        conn.shutdown();
+        conn.shutdown().await;
     }
     session.stub_manager.stop_stub().await;
     session.rpc_presence.stop().await;
     session.ctx.state.clear_deck_session();
 }
 
-fn spawn_ipc_bridge(
+async fn run_ipc_bridge(
     channel: ChannelId,
-    ipc: LocalDiscordIpc,
+    override_path: Option<PathBuf>,
+    mut to_ipc_rx: mpsc::Receiver<Vec<u8>>,
     out_tx: mpsc::Sender<Frame>,
     ipc_closed_tx: mpsc::Sender<ChannelId>,
     shutdown: CancellationToken,
-) -> mpsc::Sender<Vec<u8>> {
-    let (mut ipc_read, mut ipc_write) = ipc.into_split();
-    let (to_ipc_tx, mut to_ipc_rx) = mpsc::channel::<Vec<u8>>(64);
-
-    tokio::spawn(async move {
-        let mut buf = vec![0_u8; IPC_BUFFER_SIZE];
-        loop {
-            tokio::select! {
-                () = shutdown.cancelled() => break,
-                incoming = to_ipc_rx.recv() => {
-                    match incoming {
-                        Some(bytes) => {
-                            if ipc_write.write_all(&bytes).await.is_err() {
-                                break;
-                            }
-                            let _ = ipc_write.flush().await;
-                        },
-                        None => break,
-                    }
-                },
-                read_res = ipc_read.read(&mut buf) => {
-                    match read_res {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let frame = Frame::IpcData {
-                                channel,
-                                payload: buf[..n].to_vec(),
-                            };
-                            if out_tx.send(frame).await.is_err() {
-                                break;
-                            }
-                        },
-                    }
-                },
-            }
+) {
+    let connect_res = tokio::select! {
+        () = shutdown.cancelled() => return,
+        res = LocalDiscordIpc::connect(override_path.as_deref()) => res,
+    };
+    let ipc = match connect_res {
+        Ok(conn) => conn,
+        Err(err) => {
+            warn!(%channel, error = %err_chain(&err), "Discord IPC connect failed");
+            let _ = out_tx.try_send(Frame::IpcClose(channel));
+            let _ = ipc_closed_tx.try_send(channel);
+            return;
         }
-        let _ = out_tx.try_send(Frame::IpcClose(channel));
-        let _ = ipc_closed_tx.try_send(channel);
-    });
+    };
 
-    to_ipc_tx
+    let (mut ipc_read, mut ipc_write) = ipc.into_split();
+    let mut buf = vec![0_u8; IPC_BUFFER_SIZE];
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => break,
+            incoming = to_ipc_rx.recv() => {
+                match incoming {
+                    Some(bytes) => {
+                        if ipc_write.write_all(&bytes).await.is_err() {
+                            break;
+                        }
+                        let _ = ipc_write.flush().await;
+                    },
+                    None => break,
+                }
+            },
+            read_res = ipc_read.read(&mut buf) => {
+                match read_res {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let frame = Frame::IpcData {
+                            channel,
+                            payload: buf[..n].to_vec(),
+                        };
+                        if out_tx.send(frame).await.is_err() {
+                            break;
+                        }
+                    },
+                }
+            },
+        }
+    }
+    let _ = out_tx.try_send(Frame::IpcClose(channel));
+    let _ = ipc_closed_tx.try_send(channel);
 }

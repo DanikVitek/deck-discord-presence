@@ -33,9 +33,15 @@ pub use detectable::{
 pub use rpc_presence::RpcPresenceManager;
 pub use state::{
     DaemonState,
+    PairingError,
     StatusSnapshot,
 };
 pub use stub_manager::{
     RelativeExePath,
     StubManager,
 };
+
+/// Formats an [`anyhow::Error`] with its full cause chain (`{err:#}`) lazily without allocation.
+pub(crate) fn err_chain(err: &anyhow::Error) -> impl core::fmt::Display + '_ {
+    core::fmt::from_fn(move |f| write!(f, "{err:#}"))
+}

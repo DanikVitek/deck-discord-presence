@@ -1,4 +1,8 @@
 use core::time::Duration;
+#[cfg(unix)]
+use std::fs::Permissions;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -7,23 +11,51 @@ use anyhow::{
     Result,
     bail,
 };
+#[cfg(windows)]
+use deck_discord_protocol::fs::write_private_file;
+#[cfg(windows)]
+use deck_discord_protocol::{
+    AuthToken,
+    auth,
+};
 use serde::{
     Deserialize,
     Serialize,
 };
 use tokio::io::{
     AsyncBufReadExt,
+    AsyncRead,
     AsyncReadExt,
+    AsyncWrite,
     AsyncWriteExt,
     BufReader,
 };
-use tokio::sync::mpsc;
+#[cfg(windows)]
+use tokio::net::{
+    TcpListener,
+    TcpStream,
+};
+#[cfg(unix)]
+use tokio::net::{
+    UnixListener,
+    UnixStream,
+};
+use tokio::sync::{
+    mpsc,
+    oneshot,
+};
+use tokio::task::JoinSet;
+use tokio::{
+    fs,
+    time,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{
     debug,
     warn,
 };
 
+use crate::err_chain;
 use crate::state::{
     DaemonState,
     StatusSnapshot,
@@ -42,13 +74,13 @@ const CONTROL_PORT_FILE: &str = "pc-control.port";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ControlEndpointInfo {
     port: u16,
-    secret: deck_discord_protocol::AuthToken,
+    secret: AuthToken,
 }
 
 #[cfg(windows)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AuthenticatedControlCommand {
-    secret: deck_discord_protocol::AuthToken,
+    secret: AuthToken,
     command: ControlCommand,
 }
 
@@ -82,7 +114,7 @@ pub enum ControlReply {
 #[derive(Debug)]
 pub enum ControlAction {
     RefreshDb {
-        reply: tokio::sync::oneshot::Sender<Result<usize>>,
+        reply: oneshot::Sender<Result<usize>>,
     },
     PairingOpened {
         pin: String,
@@ -113,24 +145,22 @@ pub async fn send_command(runtime_dir: &Path, cmd: &ControlCommand) -> Result<Co
     cfg_select! {
         unix => {
             let sock_path = runtime_dir.join(CONTROL_SOCK_NAME);
-            let stream = tokio::net::UnixStream::connect(&sock_path)
-                .await
-                .with_context(|| {
-                    format!(
-                        "no running deck-discord-pc daemon found at {}",
-                        sock_path.display()
-                    )
-                })?;
+            let stream = UnixStream::connect(&sock_path).await.with_context(|| {
+                format!(
+                    "no running deck-discord-pc daemon found at {}",
+                    sock_path.display()
+                )
+            })?;
             exchange_json_line(stream, cmd).await
         }
         windows => {
             let port_path = runtime_dir.join(CONTROL_PORT_FILE);
-            let raw = tokio::fs::read_to_string(&port_path)
+            let raw = fs::read_to_string(&port_path)
                 .await
-                .with_context(|| "no running deck-discord-pc daemon found")?;
+                .context("no running deck-discord-pc daemon found")?;
             let info: ControlEndpointInfo = serde_json::from_str(&raw)
                 .with_context(|| format!("invalid {CONTROL_PORT_FILE} file"))?;
-            let stream = tokio::net::TcpStream::connect(("127.0.0.1", info.port))
+            let stream = TcpStream::connect(("127.0.0.1", info.port))
                 .await
                 .context("failed connecting to running deck-discord-pc control port")?;
             let wrapped = AuthenticatedControlCommandRef {
@@ -148,12 +178,12 @@ pub async fn send_command(runtime_dir: &Path, cmd: &ControlCommand) -> Result<Co
 
 async fn read_bounded_line<R>(reader: R) -> Result<String>
 where
-    R: tokio::io::AsyncRead + Unpin,
+    R: AsyncRead + Unpin,
 {
     let mut limited = reader.take(MAX_CONTROL_LINE_LEN + 1);
     let mut buf_reader = BufReader::new(&mut limited);
     let mut line = String::new();
-    let n = tokio::time::timeout(CONTROL_IO_TIMEOUT, buf_reader.read_line(&mut line))
+    let n = time::timeout(CONTROL_IO_TIMEOUT, buf_reader.read_line(&mut line))
         .await
         .context("control line read timed out")??;
     if n as u64 > MAX_CONTROL_LINE_LEN {
@@ -164,7 +194,7 @@ where
 
 async fn exchange_json_line<S, T>(stream: S, payload_msg: &T) -> Result<ControlReply>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
     T: Serialize,
 {
     let (reader, mut writer) = tokio::io::split(stream);
@@ -203,7 +233,7 @@ async fn execute_command(
             }
         }
         ControlCommand::RefreshDb => {
-            let (tx, rx) = tokio::sync::oneshot::channel();
+            let (tx, rx) = oneshot::channel();
             if actions_tx
                 .send(ControlAction::RefreshDb { reply: tx })
                 .await
@@ -216,7 +246,7 @@ async fn execute_command(
                 match rx.await {
                     Ok(Ok(count)) => ControlReply::DbRefreshed { count },
                     Ok(Err(err)) => ControlReply::Error {
-                        message: err.to_string(),
+                        message: format!("{err:#}"),
                     },
                     Err(_) => ControlReply::Error {
                         message: "refresh request canceled".to_owned(),
@@ -229,7 +259,7 @@ async fn execute_command(
 
 async fn send_reply<W>(mut writer: W, reply: &ControlReply)
 where
-    W: tokio::io::AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin,
 {
     if let Ok(mut encoded) = serde_json::to_vec(reply) {
         encoded.push(b'\n');
@@ -240,13 +270,17 @@ where
 
 #[cfg(unix)]
 async fn handle_client(
-    stream: tokio::net::UnixStream,
+    stream: UnixStream,
     state: Arc<DaemonState>,
     actions_tx: mpsc::Sender<ControlAction>,
 ) {
     let (reader, writer) = tokio::io::split(stream);
-    let Ok(line) = read_bounded_line(reader).await else {
-        return;
+    let line = match read_bounded_line(reader).await {
+        Ok(line) => line,
+        Err(err) => {
+            debug!(error = %err_chain(&err), "control client read failed");
+            return;
+        }
     };
     if line.trim().is_empty() {
         return;
@@ -262,14 +296,18 @@ async fn handle_client(
 
 #[cfg(windows)]
 async fn handle_windows_client(
-    stream: tokio::net::TcpStream,
-    expected_secret: Arc<deck_discord_protocol::AuthToken>,
+    stream: TcpStream,
+    expected_secret: Arc<AuthToken>,
     state: Arc<DaemonState>,
     actions_tx: mpsc::Sender<ControlAction>,
 ) {
     let (reader, writer) = tokio::io::split(stream);
-    let Ok(line) = read_bounded_line(reader).await else {
-        return;
+    let line = match read_bounded_line(reader).await {
+        Ok(line) => line,
+        Err(err) => {
+            debug!(error = %err_chain(&err), "control client read failed");
+            return;
+        }
     };
     if line.trim().is_empty() {
         return;
@@ -298,31 +336,28 @@ async fn run_unix_control_server(
     actions_tx: mpsc::Sender<ControlAction>,
     shutdown: CancellationToken,
 ) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    tokio::fs::create_dir_all(runtime_dir).await?;
+    fs::create_dir_all(runtime_dir).await?;
     let sock_path = runtime_dir.join(CONTROL_SOCK_NAME);
-    if tokio::fs::try_exists(&sock_path).await.unwrap_or(false) {
-        let _ = tokio::fs::remove_file(&sock_path).await;
+    if fs::try_exists(&sock_path).await.unwrap_or(false) {
+        let _ = fs::remove_file(&sock_path).await;
     }
 
-    let listener = tokio::net::UnixListener::bind(&sock_path)
+    let listener = UnixListener::bind(&sock_path)
         .with_context(|| format!("failed to bind control socket {}", sock_path.display()))?;
-    tokio::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).await?;
+    fs::set_permissions(&sock_path, Permissions::from_mode(0o600)).await?;
     debug!(path = %sock_path.display(), "PC local control socket listening");
 
+    let mut clients = JoinSet::new();
     loop {
         tokio::select! {
-            () = shutdown.cancelled() => {
-                let _ = tokio::fs::remove_file(&sock_path).await;
-                return Ok(());
-            },
+            () = shutdown.cancelled() => break,
+            Some(_) = clients.join_next(), if !clients.is_empty() => {},
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _)) => {
                         let st = Arc::clone(&state);
                         let tx = actions_tx.clone();
-                        tokio::spawn(handle_client(stream, st, tx));
+                        clients.spawn(handle_client(stream, st, tx));
                     },
                     Err(err) => {
                         warn!(error = %err, "control socket accept error");
@@ -331,6 +366,10 @@ async fn run_unix_control_server(
             },
         }
     }
+    clients.abort_all();
+    while clients.join_next().await.is_some() {}
+    let _ = fs::remove_file(&sock_path).await;
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -340,35 +379,34 @@ async fn run_windows_control_server(
     actions_tx: mpsc::Sender<ControlAction>,
     shutdown: CancellationToken,
 ) -> Result<()> {
-    tokio::fs::create_dir_all(runtime_dir).await?;
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    fs::create_dir_all(runtime_dir).await?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
-    let secret = deck_discord_protocol::auth::generate_token();
+    let secret = auth::generate_token();
     let info = ControlEndpointInfo {
         port,
         secret: secret.clone(),
     };
     let port_path = runtime_dir.join(CONTROL_PORT_FILE);
     let encoded = serde_json::to_vec(&info)?;
-    deck_discord_protocol::fs::write_private_file(&port_path, &encoded)
+    write_private_file(&port_path, &encoded)
         .await
         .with_context(|| format!("failed to write {}", port_path.display()))?;
     let secret_arc = Arc::new(secret);
     debug!(port, "PC local control endpoint listening");
 
+    let mut clients = JoinSet::new();
     loop {
         tokio::select! {
-            () = shutdown.cancelled() => {
-                let _ = tokio::fs::remove_file(&port_path).await;
-                return Ok(());
-            },
+            () = shutdown.cancelled() => break,
+            Some(_) = clients.join_next(), if !clients.is_empty() => {},
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _)) => {
                         let sec = Arc::clone(&secret_arc);
                         let st = Arc::clone(&state);
                         let tx = actions_tx.clone();
-                        tokio::spawn(handle_windows_client(stream, sec, st, tx));
+                        clients.spawn(handle_windows_client(stream, sec, st, tx));
                     },
                     Err(err) => {
                         warn!(error = %err, "control TCP accept error");
@@ -377,4 +415,8 @@ async fn run_windows_control_server(
             },
         }
     }
+    clients.abort_all();
+    while clients.join_next().await.is_some() {}
+    let _ = fs::remove_file(&port_path).await;
+    Ok(())
 }

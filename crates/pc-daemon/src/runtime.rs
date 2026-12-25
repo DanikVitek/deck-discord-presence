@@ -1,7 +1,4 @@
-use core::net::{
-    IpAddr,
-    SocketAddr,
-};
+use core::net::SocketAddr;
 use core::time::Duration;
 use std::path::{
     Path,
@@ -9,13 +6,14 @@ use std::path::{
 };
 use std::sync::Arc;
 
-use anyhow::{
-    Context,
-    Result,
-};
+use anyhow::Result;
 use parking_lot::RwLock;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{
+    self,
+    JoinHandle,
+};
+use tokio::time;
 use tokio_util::sync::CancellationToken;
 use tracing::{
     error,
@@ -34,6 +32,7 @@ use crate::control::{
 };
 use crate::detectable::DetectableDb;
 use crate::discovery::run_discovery_responder;
+use crate::err_chain;
 use crate::server::{
     ServerContext,
     run_tcp_server,
@@ -55,10 +54,16 @@ struct BackgroundServices {
 
 impl BackgroundServices {
     async fn join_all(self) {
-        let _ = self.server.await;
-        let _ = self.control.await;
-        if let Some(task) = self.discovery {
-            let _ = task.await;
+        if let Err(err) = self.server.await {
+            warn!(error = %err, "TCP relay server task ended abnormally");
+        }
+        if let Err(err) = self.control.await {
+            warn!(error = %err, "control server task ended abnormally");
+        }
+        if let Some(task) = self.discovery
+            && let Err(err) = task.await
+        {
+            warn!(error = %err, "discovery responder task ended abnormally");
         }
     }
 }
@@ -76,7 +81,7 @@ async fn init_daemon_state(
 ) -> Result<(Arc<DaemonState>, Arc<RwLock<DetectableDb>>, String)> {
     let db = DetectableDb::load_or_fetch(data_dir, config.detectable_db_ttl_hours).await?;
     let initial_db_count = db.len();
-    let autostart_enabled = tokio::task::spawn_blocking(autostart::is_any_enabled)
+    let autostart_enabled = task::spawn_blocking(autostart::is_any_enabled)
         .await
         .unwrap_or(false);
     let hostname = config.effective_hostname().await;
@@ -114,7 +119,7 @@ fn spawn_background_services(
         let tok = shutdown.child_token();
         tokio::spawn(async move {
             if let Err(err) = run_discovery_responder(port, st, tok).await {
-                warn!(error = %err, "UDP discovery responder exited");
+                warn!(error = %err_chain(&err), "UDP discovery responder exited");
             }
         })
     });
@@ -125,7 +130,7 @@ fn spawn_background_services(
         let tok = shutdown.child_token();
         tokio::spawn(async move {
             if let Err(err) = run_control_server(&rdir, st, ctrl_tx, tok).await {
-                warn!(error = %err, "control server exited");
+                warn!(error = %err_chain(&err), "control server exited");
             }
         })
     };
@@ -134,7 +139,7 @@ fn spawn_background_services(
         let tok = shutdown.child_token();
         tokio::spawn(async move {
             if let Err(err) = run_tcp_server(tcp_addr, server_ctx, stub_manager, tok).await {
-                error!(error = %err, "TCP relay server failed");
+                error!(error = %err_chain(&err), "TCP relay server failed");
             }
         })
     };
@@ -147,7 +152,7 @@ fn spawn_background_services(
 }
 
 async fn toggle_autostart(state: &DaemonState) {
-    let outcome = tokio::task::spawn_blocking(|| {
+    let outcome = task::spawn_blocking(|| {
         let current = autostart::is_any_enabled();
         let res = if current {
             autostart::disable_all()
@@ -170,7 +175,7 @@ async fn toggle_autostart(state: &DaemonState) {
             });
         }
         Ok((_current, Err(err))) => {
-            warn!(error = %err, "failed toggling auto-start from tray");
+            warn!(error = %err_chain(&err), "failed toggling auto-start from tray");
         }
         Err(err) => {
             warn!(error = %err, "auto-start toggle task failed");
@@ -193,7 +198,7 @@ async fn handle_tray_action(
         }
         TrayAction::RefreshDb => {
             if let Err(err) = DetectableDb::refresh_shared(data_dir, db, state).await {
-                warn!(error = %err, "failed refreshing Discord detectable DB");
+                warn!(error = %err_chain(&err), "failed refreshing Discord detectable DB");
             }
             false
         }
@@ -233,8 +238,8 @@ async fn run_event_loop(
     tray_rx: &mut mpsc::Receiver<TrayAction>,
     ctrl_rx: &mut mpsc::Receiver<ControlAction>,
 ) {
-    let mut pairing_tick = tokio::time::interval(Duration::from_secs(5));
-    pairing_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut pairing_tick = time::interval(Duration::from_secs(5));
+    pairing_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -270,15 +275,11 @@ pub async fn run_daemon(
     let data_dir = PcConfig::default_data_dir()?;
     let (state, db, hostname) = init_daemon_state(&config, &data_dir, open_pair_on_start).await?;
 
-    let bind_ip: IpAddr = config
-        .bind_addr
-        .parse()
-        .with_context(|| format!("invalid bind_addr `{}`", config.bind_addr))?;
     let tcp_port = config.tcp_port;
     let discovery_port = config.discovery_port;
     let enable_discovery = config.enable_discovery;
     let enable_tray = config.enable_tray;
-    let tcp_addr = SocketAddr::new(bind_ip, tcp_port);
+    let tcp_addr = SocketAddr::new(config.bind_addr, tcp_port);
 
     let stub_manager = StubManager::new(
         data_dir.join("stubs"),
@@ -314,7 +315,7 @@ pub async fn run_daemon(
             }}
         }
     {
-        warn!(error = %err, "system tray unavailable; continuing headless");
+        warn!(error = %err_chain(&err), "system tray unavailable; continuing headless");
     }
 
     let services = spawn_background_services(

@@ -77,7 +77,7 @@ fn build_win32_tray(initial: &StatusSnapshot) -> Result<Win32Tray> {
     menu.append(&quit_item)?;
 
     let icon = Icon::from_rgba(
-        rgba_icon(icon_kind_for(initial)),
+        rgba_icon(icon_kind_for(initial)).to_vec(),
         u32::from(ICON_SIZE),
         u32::from(ICON_SIZE),
     )
@@ -151,7 +151,7 @@ pub async fn spawn(
                         .set_checked(snap.autostart_enabled);
                     let _ = win32_tray.tray.set_tooltip(Some(format_status_line(&snap)));
                     if let Ok(next_icon) = Icon::from_rgba(
-                        rgba_icon(icon_kind_for(&snap)),
+                        rgba_icon(icon_kind_for(&snap)).to_vec(),
                         u32::from(ICON_SIZE),
                         u32::from(ICON_SIZE),
                     ) {

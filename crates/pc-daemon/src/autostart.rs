@@ -1,9 +1,14 @@
+use std::env;
+
 use anyhow::{
     Context,
     Result,
     anyhow,
 };
-use auto_launch::AutoLaunchBuilder;
+use auto_launch::{
+    AutoLaunch,
+    AutoLaunchBuilder,
+};
 use clap::ValueEnum;
 
 const APP_NAME: &str = "deck-discord-pc";
@@ -18,8 +23,8 @@ pub enum AutostartMode {
     Xdg,
 }
 
-fn build_launcher(mode: AutostartMode) -> Result<auto_launch::AutoLaunch> {
-    let exe = std::env::current_exe().context("failed to determine current executable path")?;
+fn build_launcher(mode: AutostartMode) -> Result<AutoLaunch> {
+    let exe = env::current_exe().context("failed to determine current executable path")?;
     let exe_str = exe
         .to_str()
         .context("executable path contains invalid UTF-8")?;

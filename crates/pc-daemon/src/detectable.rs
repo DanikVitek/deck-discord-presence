@@ -1,4 +1,5 @@
 use core::fmt::NumBuffer;
+use core::mem;
 use core::time::Duration;
 use std::path::Path;
 use std::time::{
@@ -8,9 +9,14 @@ use std::time::{
 
 use anyhow::{
     Context,
+    Error,
     Result,
 };
 use deck_discord_protocol::fs::write_atomic_file;
+use deck_discord_protocol::text::{
+    AsciiCaseInsensitiveKey,
+    AsciiCaseInsensitiveRef,
+};
 use deck_discord_protocol::{
     DiscordAppId,
     GameInfo,
@@ -19,9 +25,14 @@ use deck_discord_protocol::{
 };
 use hashbrown::HashMap;
 use hashbrown::hash_map::EntryRef;
+use parking_lot::RwLock;
 use serde::{
     Deserialize,
     Serialize,
+};
+use tokio::{
+    fs,
+    task,
 };
 use tracing::{
     info,
@@ -29,6 +40,8 @@ use tracing::{
 };
 
 use crate::config::CustomGameMapping;
+use crate::err_chain;
+use crate::state::DaemonState;
 use crate::stub_manager::RelativeExePath;
 
 /// Official Discord detectable applications database endpoint.
@@ -107,6 +120,36 @@ enum BasenameEntry {
     Ambiguous,
 }
 
+#[derive(Debug, Clone)]
+enum AppIndexList {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl AppIndexList {
+    fn push_unique(&mut self, idx: usize) {
+        match self {
+            Self::One(existing) => {
+                if *existing != idx {
+                    *self = Self::Many(vec![*existing, idx]);
+                }
+            }
+            Self::Many(vec) => {
+                if vec.last().copied() != Some(idx) && !vec.contains(&idx) {
+                    vec.push(idx);
+                }
+            }
+        }
+    }
+
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::One(idx) => core::slice::from_ref(idx),
+            Self::Many(vec) => vec.as_slice(),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct CacheMeta {
     fetched_at_unix_secs: u64,
@@ -116,10 +159,10 @@ struct CacheMeta {
 #[derive(Debug, Clone, Default)]
 pub struct DetectableDb {
     apps: Vec<DetectableApp>,
-    by_steam_app_id: HashMap<SteamAppId, Vec<usize>>,
-    by_exe_suffix: HashMap<String, Vec<usize>>,
+    by_steam_app_id: HashMap<SteamAppId, AppIndexList>,
+    by_exe_suffix: HashMap<String, AppIndexList>,
     by_exe_basename: HashMap<String, BasenameEntry>,
-    by_normalized_name: HashMap<String, Vec<usize>>,
+    by_normalized_name: HashMap<String, AppIndexList>,
 }
 
 impl DetectableDb {
@@ -138,36 +181,43 @@ impl DetectableDb {
     /// Builds search indices from raw detectable application entries.
     #[must_use]
     pub fn from_apps(apps: Vec<DetectableApp>) -> Self {
-        let mut by_steam_app_id: HashMap<SteamAppId, Vec<usize>> = HashMap::new();
-        let mut by_exe_suffix: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut by_exe_basename: HashMap<String, BasenameEntry> = HashMap::new();
-        let mut by_normalized_name: HashMap<String, Vec<usize>> = HashMap::new();
+        let app_count = apps.len();
+        let mut by_steam_app_id: HashMap<SteamAppId, AppIndexList> =
+            HashMap::with_capacity(app_count / 2);
+        let mut by_exe_suffix: HashMap<String, AppIndexList> = HashMap::with_capacity(app_count);
+        let mut by_exe_basename: HashMap<String, BasenameEntry> = HashMap::with_capacity(app_count);
+        let mut by_normalized_name: HashMap<String, AppIndexList> =
+            HashMap::with_capacity(app_count);
+        let mut scratch = String::new();
 
         for (idx, app) in apps.iter().enumerate() {
             for sku in &app.third_party_skus {
                 if sku.distributor.eq_ignore_ascii_case("steam")
                     && let Some(raw_id) = sku.id.as_deref()
-                    && let Ok(parsed) = raw_id.trim().parse::<u32>()
+                    && let Ok(app_id) = raw_id.parse::<SteamAppId>()
                 {
-                    push_unique(by_steam_app_id.entry(SteamAppId(parsed)).or_default(), idx);
+                    by_steam_app_id
+                        .entry(app_id)
+                        .and_modify(|list| list.push_unique(idx))
+                        .or_insert(AppIndexList::One(idx));
                 }
             }
 
-            let norm_name = normalize_title(&app.name);
-            if !norm_name.is_empty() {
-                push_unique(by_normalized_name.entry(norm_name).or_default(), idx);
+            normalize_title_into(&app.name, &mut scratch);
+            if !scratch.is_empty() {
+                insert_string_index(&mut by_normalized_name, &scratch, idx);
             }
             for alias in &app.aliases {
-                let norm_alias = normalize_title(alias);
-                if !norm_alias.is_empty() {
-                    push_unique(by_normalized_name.entry(norm_alias).or_default(), idx);
+                normalize_title_into(alias, &mut scratch);
+                if !scratch.is_empty() {
+                    insert_string_index(&mut by_normalized_name, &scratch, idx);
                 }
             }
 
             for exe in &app.executables {
-                let norm_path = normalize_exe_path(&exe.name);
-                if !norm_path.is_empty() {
-                    if let Some(base) = exe_basename(&norm_path) {
+                normalize_exe_path_into(&exe.name, &mut scratch);
+                if !scratch.is_empty() {
+                    if let Some(base) = exe_basename(&scratch) {
                         match by_exe_basename.entry_ref(base) {
                             EntryRef::Vacant(slot) => {
                                 slot.insert_with_key(base.to_owned(), BasenameEntry::Unique(idx));
@@ -182,7 +232,7 @@ impl DetectableDb {
                             }
                         }
                     }
-                    push_unique(by_exe_suffix.entry(norm_path).or_default(), idx);
+                    insert_string_index(&mut by_exe_suffix, &scratch, idx);
                 }
             }
         }
@@ -209,13 +259,13 @@ impl DetectableDb {
         let db_path = cache_dir.join("detectable.json");
         let meta_path = cache_dir.join("detectable.meta.json");
 
-        if tokio::fs::try_exists(&db_path).await.unwrap_or(false)
+        if fs::try_exists(&db_path).await.unwrap_or(false)
             && is_cache_fresh(&meta_path, ttl_hours).await
         {
-            let loaded = match tokio::fs::read(&db_path).await {
-                Ok(bytes) => tokio::task::spawn_blocking(move || Self::from_json_bytes(&bytes))
+            let loaded = match fs::read(&db_path).await {
+                Ok(bytes) => task::spawn_blocking(move || Self::from_json_bytes(&bytes))
                     .await
-                    .map_err(anyhow::Error::from)
+                    .map_err(Error::from)
                     .and_then(|res| res),
                 Err(err) => Err(err.into()),
             };
@@ -225,7 +275,7 @@ impl DetectableDb {
                     return Ok(db);
                 }
                 Err(err) => {
-                    warn!(error = %err, "failed to load cached detectable DB; refetching");
+                    warn!(error = %err_chain(&err), "failed to load cached detectable DB; refetching");
                 }
             }
         }
@@ -233,18 +283,18 @@ impl DetectableDb {
         match Self::fetch_and_save(cache_dir).await {
             Ok(db) => Ok(db),
             Err(fetch_err) => {
-                if tokio::fs::try_exists(&db_path).await.unwrap_or(false) {
+                if fs::try_exists(&db_path).await.unwrap_or(false) {
                     warn!(
-                        error = %fetch_err,
+                        error = %err_chain(&fetch_err),
                         "failed to refresh Discord detectable DB; falling back to stale cache"
                     );
-                    let bytes = tokio::fs::read(&db_path).await?;
-                    tokio::task::spawn_blocking(move || Self::from_json_bytes(&bytes))
+                    let bytes = fs::read(&db_path).await?;
+                    task::spawn_blocking(move || Self::from_json_bytes(&bytes))
                         .await
                         .context("detectable DB parse task failed")?
                 } else {
                     warn!(
-                        error = %fetch_err,
+                        error = %err_chain(&fetch_err),
                         "failed to fetch Discord detectable DB and no cache exists; continuing with empty DB"
                     );
                     Ok(Self::default())
@@ -256,7 +306,7 @@ impl DetectableDb {
     /// Forces a fresh download of Discord's detectable DB and persists it atomically to
     /// `cache_dir`.
     pub async fn fetch_and_save(cache_dir: &Path) -> Result<Self> {
-        tokio::fs::create_dir_all(cache_dir).await?;
+        fs::create_dir_all(cache_dir).await?;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
@@ -274,7 +324,7 @@ impl DetectableDb {
             .context("failed reading detectable DB response body")?;
 
         let parse_bytes = bytes.clone();
-        let db = tokio::task::spawn_blocking(move || Self::from_json_bytes(&parse_bytes))
+        let db = task::spawn_blocking(move || Self::from_json_bytes(&parse_bytes))
             .await
             .context("detectable DB parse task failed")??;
         let db_path = cache_dir.join("detectable.json");
@@ -293,18 +343,18 @@ impl DetectableDb {
         Ok(db)
     }
 
-    /// Downloads a fresh detectable DB, swaps it into `db`, and updates daemon status.
+    /// Downloads a fresh detectable DB, swaps it into `db`, and updates [`DaemonState`].
     ///
     /// Drops the previous DB instance outside the write lock on Tokio's blocking pool.
     pub async fn refresh_shared(
         cache_dir: &Path,
-        db: &parking_lot::RwLock<Self>,
-        state: &crate::state::DaemonState,
+        db: &RwLock<Self>,
+        state: &DaemonState,
     ) -> Result<usize> {
         let new_db = Self::fetch_and_save(cache_dir).await?;
         let count = new_db.len();
-        let old_db = core::mem::replace(&mut *db.write(), new_db);
-        let _ = tokio::task::spawn_blocking(move || drop(old_db)).await;
+        let old_db = mem::replace(&mut *db.write(), new_db);
+        let _ = task::spawn_blocking(move || drop(old_db)).await;
         state.set_detectable_db_count(count);
         Ok(count)
     }
@@ -316,7 +366,7 @@ impl DetectableDb {
         &self,
         game: &GameInfo,
         pc_os: OsKind,
-        custom_mappings: &HashMap<String, CustomGameMapping>,
+        custom_mappings: &HashMap<AsciiCaseInsensitiveKey, CustomGameMapping>,
     ) -> Option<MatchedGame> {
         if let Some(mapped) = find_custom_mapping(game, custom_mappings) {
             return build_custom_match(mapped);
@@ -329,7 +379,7 @@ impl DetectableDb {
         if let Some(app_id) = game.app_id
             && let Some(candidates) = self.by_steam_app_id.get(&app_id)
             && let Some(matched) = self.best_candidate_match(
-                candidates,
+                candidates.as_slice(),
                 pc_os,
                 &norm_exe_name,
                 MatchSource::SteamAppId,
@@ -346,7 +396,7 @@ impl DetectableDb {
         for suffix in candidate_suffixes(&norm_exe_path) {
             if let Some(candidates) = self.by_exe_suffix.get(suffix)
                 && let Some(matched) = self.best_candidate_match(
-                    candidates,
+                    candidates.as_slice(),
                     pc_os,
                     &norm_exe_name,
                     MatchSource::ExecutableSuffix,
@@ -363,7 +413,7 @@ impl DetectableDb {
         let norm_title = normalize_title(&game.name);
         if let Some(candidates) = self.by_normalized_name.get(&norm_title)
             && let Some(matched) = self.best_candidate_match(
-                candidates,
+                candidates.as_slice(),
                 pc_os,
                 &norm_exe_name,
                 MatchSource::TitleOrAlias,
@@ -470,9 +520,12 @@ enum CandidateStrategy {
     RpcFallback,
 }
 
-fn push_unique(vec: &mut Vec<usize>, idx: usize) {
-    if vec.last().copied() != Some(idx) && !vec.contains(&idx) {
-        vec.push(idx);
+fn insert_string_index(map: &mut HashMap<String, AppIndexList>, key: &str, idx: usize) {
+    match map.entry_ref(key) {
+        EntryRef::Occupied(mut slot) => slot.get_mut().push_unique(idx),
+        EntryRef::Vacant(slot) => {
+            slot.insert_with_key(key.to_owned(), AppIndexList::One(idx));
+        }
     }
 }
 
@@ -480,10 +533,10 @@ fn build_custom_match(mapped: &CustomGameMapping) -> Option<MatchedGame> {
     let norm_path = normalize_exe_path(&mapped.executable_path);
     let discord_app_id = mapped
         .discord_app_id
-        .as_deref()
-        .map(str::trim)
+        .as_ref()
+        .map(|id| id.as_str().trim())
         .filter(|id| !id.is_empty())
-        .map(|id| DiscordAppId(id.to_owned()));
+        .map(DiscordAppId::from);
     if !norm_path.is_empty() {
         match RelativeExePath::parse(&norm_path) {
             Ok(relative_exe_path) => {
@@ -499,7 +552,7 @@ fn build_custom_match(mapped: &CustomGameMapping) -> Option<MatchedGame> {
             }
             Err(err) => {
                 warn!(
-                    error = %err,
+                    error = %err_chain(&err),
                     game = %mapped.display_name,
                     path = %mapped.executable_path,
                     "custom mapping executable_path is invalid"
@@ -523,26 +576,21 @@ fn build_custom_match(mapped: &CustomGameMapping) -> Option<MatchedGame> {
 
 fn find_custom_mapping<'a>(
     game: &GameInfo,
-    custom_mappings: &'a HashMap<String, CustomGameMapping>,
+    custom_mappings: &'a HashMap<AsciiCaseInsensitiveKey, CustomGameMapping>,
 ) -> Option<&'a CustomGameMapping> {
     if custom_mappings.is_empty() {
         return None;
     }
     if let Some(app_id) = game.app_id {
         let mut buf = NumBuffer::new();
-        if let Some(mapping) = custom_mappings.get(app_id.0.format_into(&mut buf)) {
+        let app_id_str = app_id.0.format_into(&mut buf);
+        if let Some(mapping) = custom_mappings.get(&AsciiCaseInsensitiveRef(app_id_str)) {
             return Some(mapping);
         }
     }
     custom_mappings
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(&game.exe_name))
-        .or_else(|| {
-            custom_mappings
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(&game.name))
-        })
-        .map(|(_, mapping)| mapping)
+        .get(&AsciiCaseInsensitiveRef(&game.exe_name))
+        .or_else(|| custom_mappings.get(&AsciiCaseInsensitiveRef(&game.name)))
 }
 
 /// Selects the highest-scoring valid executable rule for `pc_os`.
@@ -586,16 +634,33 @@ fn select_executable(
 }
 
 fn normalize_exe_path(raw: &str) -> String {
-    let stripped = raw.trim().trim_start_matches(['/', '\\', '>']);
-    let mut out = String::with_capacity(stripped.len());
-    for ch in stripped.chars() {
-        out.push(if ch == '\\' {
-            '/'
-        } else {
-            ch.to_ascii_lowercase()
-        });
-    }
-    out
+    raw.trim()
+        .trim_start_matches(['/', '\\', '>'])
+        .chars()
+        .map(|ch| {
+            if ch == '\\' {
+                '/'
+            } else {
+                ch.to_ascii_lowercase()
+            }
+        })
+        .collect()
+}
+
+fn normalize_exe_path_into(raw: &str, out: &mut String) {
+    out.clear();
+    out.extend(
+        raw.trim()
+            .trim_start_matches(['/', '\\', '>'])
+            .chars()
+            .map(|ch| {
+                if ch == '\\' {
+                    '/'
+                } else {
+                    ch.to_ascii_lowercase()
+                }
+            }),
+    );
 }
 
 fn normalize_title(raw: &str) -> String {
@@ -603,6 +668,15 @@ fn normalize_title(raw: &str) -> String {
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
         .collect()
+}
+
+fn normalize_title_into(raw: &str, out: &mut String) {
+    out.clear();
+    out.extend(
+        raw.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase()),
+    );
 }
 
 fn exe_basename(normalized_path: &str) -> Option<&str> {
@@ -626,7 +700,7 @@ fn now_unix_secs() -> u64 {
 }
 
 async fn is_cache_fresh(meta_path: &Path, ttl_hours: u64) -> bool {
-    let Ok(bytes) = tokio::fs::read(meta_path).await else {
+    let Ok(bytes) = fs::read(meta_path).await else {
         return false;
     };
     let Ok(meta) = serde_json::from_slice::<CacheMeta>(&bytes) else {
@@ -729,9 +803,9 @@ mod tests {
         let db = sample_db();
         let mut custom = HashMap::new();
         custom.insert(
-            "MyGame.EXE".to_owned(),
+            AsciiCaseInsensitiveKey::from("MyGame.EXE"),
             CustomGameMapping {
-                discord_app_id: Some("999".to_owned()),
+                discord_app_id: Some(DiscordAppId::from("999")),
                 display_name: "My Custom Game".to_owned(),
                 executable_path: "CustomDir/mygame.exe".to_owned(),
                 arguments: Some("--stub".to_owned()),

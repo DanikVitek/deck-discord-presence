@@ -3,6 +3,7 @@
     reason = "#[zbus::interface] expands to a sibling Interface impl referencing std::collections::HashMap"
 )]
 
+use core::future;
 use core::pin::Pin;
 use core::sync::atomic::{
     AtomicU32,
@@ -10,6 +11,7 @@ use core::sync::atomic::{
 };
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::process;
 use std::sync::Arc;
 
 use anyhow::{
@@ -214,7 +216,7 @@ impl SniItem {
 
     #[zbus(property)]
     fn menu(&self) -> ObjectPath<'static> {
-        MENU_PATH.clone()
+        MENU_PATH
     }
 
     #[zbus(property)]
@@ -229,9 +231,9 @@ impl SniItem {
 
     #[zbus(property)]
     fn icon_pixmap(&self) -> Vec<Pixmap> {
-        let snap = self.state.borrow_snapshot();
+        let kind = icon_kind_for(&self.state.borrow_snapshot());
         let size = i32::from(ICON_SIZE);
-        vec![(size, size, argb_icon(icon_kind_for(&snap)))]
+        vec![(size, size, argb_icon(kind).to_vec())]
     }
 
     #[zbus(property)]
@@ -308,7 +310,9 @@ impl DbusMenu {
         let snap = self.state.borrow_snapshot();
         let revision = self.revision.load(Ordering::Relaxed);
         let include_children = recursion_depth != 0;
-        let layout = build_layout(&snap, parent, include_children, &property_names)
+        let layout = build_layout(&snap, parent, include_children, &property_names);
+        drop(snap);
+        let layout = layout
             .ok_or_else(|| FdoError::InvalidArgs("failed to serialize menu layout".to_owned()))?;
         Ok((revision, layout))
     }
@@ -466,18 +470,23 @@ fn build_layout<S: AsRef<str>>(
     property_names: &[S],
 ) -> Option<MenuItemLayout> {
     let properties = build_menu_properties(snap, parent, property_names);
-    let mut children = Vec::new();
-    if parent == MenuItemId::Root && include_children {
-        for child in MenuItemId::MENU_ITEMS {
-            let child_props = build_menu_properties(snap, child, property_names);
-            let node = MenuItemLayout {
-                id: child.as_i32(),
-                properties: child_props,
-                children: Vec::new(),
-            };
-            children.push(node.into_variant().ok()?);
-        }
-    }
+    let children = if parent == MenuItemId::Root && include_children {
+        MenuItemId::MENU_ITEMS
+            .into_iter()
+            .map(|child| {
+                let child_props = build_menu_properties(snap, child, property_names);
+                MenuItemLayout {
+                    id: child.as_i32(),
+                    properties: child_props,
+                    children: Vec::new(),
+                }
+                .into_variant()
+                .ok()
+            })
+            .collect::<Option<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
     Some(MenuItemLayout {
         id: parent.as_i32(),
         properties,
@@ -595,7 +604,7 @@ async fn next_stream_item<S>(stream: &mut S) -> Option<S::Item>
 where
     S: Stream + Unpin,
 {
-    core::future::poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
+    future::poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
 }
 
 pub async fn spawn(
@@ -603,7 +612,7 @@ pub async fn spawn(
     actions_tx: mpsc::Sender<TrayAction>,
     shutdown: CancellationToken,
 ) -> Result<()> {
-    let bus_name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
+    let bus_name = format!("org.kde.StatusNotifierItem-{}-1", process::id());
     let revision = Arc::new(AtomicU32::new(1));
 
     let sni = SniItem {
@@ -662,7 +671,7 @@ pub async fn spawn(
                 signal = async {
                     match owner_changes.as_mut() {
                         Some(stream) => next_stream_item(stream).await,
-                        None => core::future::pending().await,
+                        None => future::pending().await,
                     }
                 } => {
                     if let Some(msg) = signal
