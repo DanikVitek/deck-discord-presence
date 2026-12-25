@@ -15,6 +15,7 @@ use tray_icon::menu::{
 };
 use tray_icon::{
     Icon,
+    TrayIcon,
     TrayIconBuilder,
 };
 use windows_sys::Win32::Foundation::HWND;
@@ -26,7 +27,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TranslateMessage,
 };
 
-use crate::state::DaemonState;
+use crate::state::{
+    DaemonState,
+    StatusSnapshot,
+};
 use crate::tray::icon::{
     ICON_SIZE,
     rgba_icon,
@@ -39,47 +43,81 @@ use crate::tray::{
     icon_kind_for,
 };
 
-pub fn spawn(
+struct Win32Tray {
+    tray: TrayIcon,
+    status_item: MenuItem,
+    detail_item: MenuItem,
+    pair_item: MenuItem,
+    refresh_item: MenuItem,
+    autostart_item: CheckMenuItem,
+    quit_item: MenuItem,
+}
+
+fn build_win32_tray(initial: &StatusSnapshot) -> Result<Win32Tray> {
+    let menu = Menu::new();
+    let status_item = MenuItem::new(format_status_line(initial), false, None);
+    let detail_item = MenuItem::new(format_detail_line(initial), false, None);
+    let pair_item = MenuItem::new(format_pairing_label(initial), true, None);
+    let refresh_item = MenuItem::new("Refresh Discord Games DB", true, None);
+    let autostart_item =
+        CheckMenuItem::new("Auto-Start on Login", true, initial.autostart_enabled, None);
+    let quit_item = MenuItem::new("Quit", true, None);
+
+    menu.append(&status_item)?;
+    menu.append(&detail_item)?;
+    menu.append(&PredefinedMenuItem::separator())?;
+    menu.append(&pair_item)?;
+    menu.append(&refresh_item)?;
+    menu.append(&autostart_item)?;
+    menu.append(&PredefinedMenuItem::separator())?;
+    menu.append(&quit_item)?;
+
+    let icon = Icon::from_rgba(
+        rgba_icon(icon_kind_for(initial)),
+        u32::from(ICON_SIZE),
+        u32::from(ICON_SIZE),
+    )
+    .map_err(|err| anyhow!("failed creating tray icon: {err}"))?;
+    let tray = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip(format_status_line(initial))
+        .with_icon(icon)
+        .build()
+        .map_err(|err| anyhow!("failed creating Windows tray icon: {err}"))?;
+
+    Ok(Win32Tray {
+        tray,
+        status_item,
+        detail_item,
+        pair_item,
+        refresh_item,
+        autostart_item,
+        quit_item,
+    })
+}
+
+pub async fn spawn(
     state: &DaemonState,
     actions_tx: mpsc::Sender<TrayAction>,
     shutdown: CancellationToken,
 ) -> Result<()> {
     let initial = state.snapshot();
     let mut rx = state.subscribe();
+    let (init_tx, init_rx) = tokio::sync::oneshot::channel::<Result<()>>();
 
     thread::Builder::new()
         .name("tray-win32".to_owned())
-        .spawn(move || -> Result<()> {
-            let menu = Menu::new();
-            let status_item = MenuItem::new(format_status_line(&initial), false, None);
-            let detail_item = MenuItem::new(format_detail_line(&initial), false, None);
-            let pair_item = MenuItem::new(format_pairing_label(&initial), true, None);
-            let refresh_item = MenuItem::new("Refresh Discord Games DB", true, None);
-            let autostart_item =
-                CheckMenuItem::new("Auto-Start on Login", true, initial.autostart_enabled, None);
-            let quit_item = MenuItem::new("Quit", true, None);
-
-            menu.append(&status_item)?;
-            menu.append(&detail_item)?;
-            menu.append(&PredefinedMenuItem::separator())?;
-            menu.append(&pair_item)?;
-            menu.append(&refresh_item)?;
-            menu.append(&autostart_item)?;
-            menu.append(&PredefinedMenuItem::separator())?;
-            menu.append(&quit_item)?;
-
-            let icon = Icon::from_rgba(
-                rgba_icon(icon_kind_for(&initial)),
-                u32::from(ICON_SIZE),
-                u32::from(ICON_SIZE),
-            )
-            .map_err(|err| anyhow!("failed creating tray icon: {err}"))?;
-            let tray = TrayIconBuilder::new()
-                .with_menu(Box::new(menu))
-                .with_tooltip(format_status_line(&initial))
-                .with_icon(icon)
-                .build()
-                .map_err(|err| anyhow!("failed creating Windows tray icon: {err}"))?;
+        .spawn(move || {
+            let win32_tray = match build_win32_tray(&initial) {
+                Ok(win32_tray) => {
+                    let _ = init_tx.send(Ok(()));
+                    win32_tray
+                }
+                Err(err) => {
+                    let _ = init_tx.send(Err(err));
+                    return;
+                }
+            };
 
             let menu_rx = MenuEvent::receiver();
             let mut msg = MSG::default();
@@ -88,38 +126,43 @@ pub fn spawn(
                 pump_win32_messages(&mut msg);
 
                 while let Ok(event) = menu_rx.try_recv() {
-                    if event.id == pair_item.id() {
+                    if event.id == win32_tray.pair_item.id() {
                         let _ = actions_tx.try_send(TrayAction::OpenPairing);
-                    } else if event.id == refresh_item.id() {
+                    } else if event.id == win32_tray.refresh_item.id() {
                         let _ = actions_tx.try_send(TrayAction::RefreshDb);
-                    } else if event.id == autostart_item.id() {
+                    } else if event.id == win32_tray.autostart_item.id() {
                         let _ = actions_tx.try_send(TrayAction::ToggleAutostart);
-                    } else if event.id == quit_item.id() {
+                    } else if event.id == win32_tray.quit_item.id() {
                         let _ = actions_tx.try_send(TrayAction::Quit);
                     }
                 }
 
                 if rx.has_changed().unwrap_or(false) {
                     let snap = rx.borrow_and_update().clone();
-                    status_item.set_text(format_status_line(&snap));
-                    detail_item.set_text(format_detail_line(&snap));
-                    pair_item.set_text(format_pairing_label(&snap));
-                    autostart_item.set_checked(snap.autostart_enabled);
-                    let _ = tray.set_tooltip(Some(format_status_line(&snap)));
+                    win32_tray.status_item.set_text(format_status_line(&snap));
+                    win32_tray.detail_item.set_text(format_detail_line(&snap));
+                    win32_tray.pair_item.set_text(format_pairing_label(&snap));
+                    win32_tray
+                        .autostart_item
+                        .set_checked(snap.autostart_enabled);
+                    let _ = win32_tray.tray.set_tooltip(Some(format_status_line(&snap)));
                     if let Ok(next_icon) = Icon::from_rgba(
                         rgba_icon(icon_kind_for(&snap)),
                         u32::from(ICON_SIZE),
                         u32::from(ICON_SIZE),
                     ) {
-                        let _ = tray.set_icon(Some(next_icon));
+                        let _ = win32_tray.tray.set_icon(Some(next_icon));
                     }
                 }
 
                 thread::sleep(core::time::Duration::from_millis(50));
             }
-            Ok(())
         })
         .map_err(|err| anyhow!("failed spawning Windows tray thread: {err}"))?;
+
+    init_rx
+        .await
+        .map_err(|_| anyhow!("Windows tray thread exited before tray initialization finished"))??;
 
     Ok(())
 }

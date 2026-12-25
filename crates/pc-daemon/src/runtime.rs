@@ -294,7 +294,9 @@ pub async fn run_daemon(
             target_os = "linux" => {
                 tray::linux::spawn(Arc::clone(&state), tray_tx, shutdown.child_token()).await
             }
-            target_os = "windows" => tray::windows::spawn(&state, tray_tx, shutdown.child_token()),
+            target_os = "windows" => {
+                tray::windows::spawn(&state, tray_tx, shutdown.child_token()).await
+            }
             _ => {{
                 let _ = (&tray_tx, &shutdown);
                 Ok(())
