@@ -52,6 +52,7 @@ use crate::state::{
     ConnectedPeer,
     ConnectionState,
     DeckState,
+    set_if_changed,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -149,9 +150,8 @@ pub async fn discover_pcs(discovery_port: u16, timeout: Duration) -> Result<Vec<
             ..
         }) = DiscoverPacket::decode(&buf[..len])
             && protocol_version == PROTOCOL_VERSION
-            && !seen_ids.contains(pc_id.as_str())
+            && seen_ids.insert(pc_id.clone())
         {
-            seen_ids.insert(pc_id.clone());
             found.push(DiscoveredPc {
                 pc_id,
                 hostname,
@@ -187,11 +187,10 @@ async fn pair_with_pc_inner(
     pin: &str,
     device_name: &str,
 ) -> Result<PairSuccess> {
-    let addr = format!("{host}:{port}");
-    let stream = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(&addr))
+    let stream = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect((host, port)))
         .await
-        .with_context(|| format!("timed out connecting to {addr}"))?
-        .with_context(|| format!("failed connecting to {addr}"))?;
+        .with_context(|| format!("timed out connecting to {host}:{port}"))?
+        .with_context(|| format!("failed connecting to {host}:{port}"))?;
     let _ = stream.set_nodelay(true);
     let (reader, mut writer) = stream.into_split();
     let mut frame_reader = FrameReader::new(reader);
@@ -260,9 +259,7 @@ pub async fn run_connection_loop(
             LanDesiredState::Connect(target) => target,
         };
 
-        state.update(|s| {
-            s.connection_state = ConnectionState::Connecting;
-        });
+        state.update(|s| set_if_changed(&mut s.connection_state, ConnectionState::Connecting));
 
         let outcome = run_single_session(
             &target,
@@ -312,10 +309,11 @@ fn reset_disconnected_state(
     last_error: Option<String>,
 ) {
     state.update(|s| {
-        s.connection_state = connection_state;
-        s.last_error = last_error;
-        s.connected_peer = None;
-        s.pc_status = None;
+        let mut changed = set_if_changed(&mut s.connection_state, connection_state);
+        changed |= set_if_changed(&mut s.last_error, last_error);
+        changed |= s.connected_peer.take().is_some();
+        changed |= s.pc_status.take().is_some();
+        changed
     });
 }
 
@@ -377,11 +375,12 @@ async fn connect_and_authenticate(
     target: &LanTarget,
     state: &DeckState,
 ) -> Result<(FrameReader<OwnedReadHalf>, OwnedWriteHalf)> {
-    let addr = format!("{}:{}", target.host, target.port);
-    let stream = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(&addr))
+    let host = target.host.as_str();
+    let port = target.port;
+    let stream = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect((host, port)))
         .await
-        .with_context(|| format!("timed out connecting to {addr}"))?
-        .with_context(|| format!("failed connecting to {addr}"))?;
+        .with_context(|| format!("timed out connecting to {host}:{port}"))?
+        .with_context(|| format!("failed connecting to {host}:{port}"))?;
     let _ = stream.set_nodelay(true);
     let (reader, mut writer) = stream.into_split();
     let mut frame_reader = FrameReader::new(reader);
@@ -411,14 +410,16 @@ async fn connect_and_authenticate(
         _ => bail!("unexpected reply to AuthResponse"),
     }
 
-    info!(%addr, pc = %pc_hostname, "authenticated to PC relay daemon");
+    info!(host, port, pc = %pc_hostname, "authenticated to PC relay daemon");
+    let peer = Some(ConnectedPeer {
+        hostname: pc_hostname,
+        os: pc_os,
+    });
     state.update(|s| {
-        s.connection_state = ConnectionState::Connected;
-        s.last_error = None;
-        s.connected_peer = Some(ConnectedPeer {
-            hostname: pc_hostname,
-            os: pc_os,
-        });
+        let mut changed = set_if_changed(&mut s.connection_state, ConnectionState::Connected);
+        changed |= s.last_error.take().is_some();
+        changed |= set_if_changed(&mut s.connected_peer, peer);
+        changed
     });
 
     Ok((frame_reader, writer))

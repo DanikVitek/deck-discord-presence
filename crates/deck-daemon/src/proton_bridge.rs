@@ -1,3 +1,4 @@
+use core::fmt;
 use core::time::Duration;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{
@@ -77,12 +78,11 @@ impl ProtonBridgeManager {
     #[must_use]
     pub fn launch_option_command(&self) -> String {
         let path_str = self.helper_script_path.to_string_lossy();
-        let formatted = if path_str.contains(|c: char| c.is_whitespace() || c == '\'') {
-            shell_single_quote(&path_str)
+        if path_str.contains(|c: char| c.is_whitespace() || c == '\'') {
+            format!("{} %command%", shell_single_quote(&path_str))
         } else {
-            path_str.into_owned()
-        };
-        format!("{formatted} %command%")
+            format!("{path_str} %command%")
+        }
     }
 
     /// Updates the helper script port if user changed `ipc_bridge_port`.
@@ -326,8 +326,18 @@ async fn try_spawn_runinprefix(
     Ok(cmd.spawn()?)
 }
 
-fn shell_single_quote(raw: &str) -> String {
-    format!("'{}'", raw.replace('\'', "'\\''"))
+fn shell_single_quote(raw: &str) -> impl fmt::Display + '_ {
+    fmt::from_fn(move |f| {
+        f.write_str("'")?;
+        let mut rest = raw;
+        while let Some(idx) = rest.find('\'') {
+            f.write_str(&rest[..idx])?;
+            f.write_str("'\\''")?;
+            rest = &rest[idx + 1..];
+        }
+        f.write_str(rest)?;
+        f.write_str("'")
+    })
 }
 
 async fn write_helper_script(
@@ -338,7 +348,8 @@ async fn write_helper_script(
     if let Some(parent) = script_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let quoted_exe = shell_single_quote(&bridge_exe.to_string_lossy());
+    let exe_lossy = bridge_exe.to_string_lossy();
+    let quoted_exe = shell_single_quote(&exe_lossy);
     let content = format!(
         "#!/usr/bin/env bash\n\
          set -u\n\
@@ -357,4 +368,21 @@ async fn write_helper_script(
     tokio::fs::write(script_path, content).await?;
     tokio::fs::set_permissions(script_path, std::fs::Permissions::from_mode(0o755)).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_shell_paths_lazily() {
+        assert_eq!(
+            shell_single_quote("/tmp/bridge.exe").to_string(),
+            "'/tmp/bridge.exe'"
+        );
+        assert_eq!(
+            shell_single_quote("/home/deck/My Games/it's here.exe").to_string(),
+            r"'/home/deck/My Games/it'\''s here.exe'"
+        );
+    }
 }

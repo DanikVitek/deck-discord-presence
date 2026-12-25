@@ -157,21 +157,25 @@ impl DeckState {
         serde_json::to_value(&*self.tx.borrow())
     }
 
-    /// Mutates state and broadcasts the updated snapshot only when it actually changed.
-    pub fn update(&self, f: impl FnOnce(&mut DeckStateSnapshot)) {
-        self.tx.send_if_modified(|s| {
-            let before = s.clone();
-            f(s);
-            *s != before
-        });
+    /// Mutates state and broadcasts the updated snapshot only when `f` returns `true`.
+    pub fn update(&self, f: impl FnOnce(&mut DeckStateSnapshot) -> bool) {
+        self.tx.send_if_modified(f);
     }
 
     /// Applies an incoming [`ServerMessage::PcStatus`] update from the PC daemon.
     pub fn apply_pc_status(&self, status: ServerMessage) {
         if let ServerMessage::PcStatus(pc_status) = status {
-            self.update(|s| {
-                s.pc_status = Some(pc_status);
-            });
+            self.update(|s| set_if_changed(&mut s.pc_status, Some(pc_status)));
         }
+    }
+}
+
+/// Replaces `slot` with `value` and returns `true` only when the value changed.
+pub(crate) fn set_if_changed<T: PartialEq>(slot: &mut T, value: T) -> bool {
+    if *slot == value {
+        false
+    } else {
+        *slot = value;
+        true
     }
 }

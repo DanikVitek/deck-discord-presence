@@ -46,7 +46,10 @@ use tracing::{
     warn,
 };
 
-use crate::state::DeckState;
+use crate::state::{
+    DeckState,
+    set_if_changed,
+};
 
 const IPC_BUF_SIZE: usize = 16 * 1024;
 /// Maximum concurrent local `discord-ipc-0` client channels allowed on the Deck.
@@ -199,9 +202,8 @@ pub async fn run_ipc_listeners(
         bridge_tcp = %bridge_addr,
         "local Discord IPC listeners active"
     );
-    state.update(|s| {
-        s.ipc_socket_path = Some(unix_socket_path.display().to_string());
-    });
+    let sock_str = unix_socket_path.display().to_string();
+    state.update(|s| set_if_changed(&mut s.ipc_socket_path, Some(sock_str)));
 
     loop {
         tokio::select! {
@@ -237,8 +239,9 @@ pub async fn run_ipc_listeners(
     registry.close_all();
     let _ = tokio::fs::remove_file(&unix_socket_path).await;
     state.update(|s| {
-        s.ipc_socket_path = None;
-        s.local_ipc_clients = 0;
+        let sock_changed = s.ipc_socket_path.take().is_some();
+        let count_changed = set_if_changed(&mut s.local_ipc_clients, 0);
+        sock_changed || count_changed
     });
     Ok(())
 }
@@ -259,7 +262,7 @@ async fn handle_local_ipc_client<S>(
         return;
     };
 
-    state.update(|s| s.local_ipc_clients = registry.active_count());
+    state.update(|s| set_if_changed(&mut s.local_ipc_clients, registry.active_count()));
     debug!(%channel_id, "local Discord IPC client connected");
 
     if ipc_to_lan_tx
@@ -268,7 +271,7 @@ async fn handle_local_ipc_client<S>(
         .is_err()
     {
         let _ = registry.remove(channel_id);
-        state.update(|s| s.local_ipc_clients = registry.active_count());
+        state.update(|s| set_if_changed(&mut s.local_ipc_clients, registry.active_count()));
         return;
     }
 
@@ -307,6 +310,6 @@ async fn handle_local_ipc_client<S>(
     if registry.remove(channel_id) {
         let _ = ipc_to_lan_tx.try_send(Frame::IpcClose(channel_id));
     }
-    state.update(|s| s.local_ipc_clients = registry.active_count());
+    state.update(|s| set_if_changed(&mut s.local_ipc_clients, registry.active_count()));
     debug!(%channel_id, "local Discord IPC client disconnected");
 }

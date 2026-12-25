@@ -60,6 +60,7 @@ use crate::proton_bridge::ProtonBridgeManager;
 use crate::state::{
     ConfigView,
     DeckState,
+    set_if_changed,
 };
 
 /// Startup configuration options for [`run_daemon`].
@@ -143,9 +144,8 @@ impl DaemonRuntime {
     }
 
     async fn apply_config_change(&mut self) {
-        self.state.update(|s| {
-            s.config = ConfigView::from(&self.config);
-        });
+        self.state
+            .update(|s| set_if_changed(&mut s.config, ConfigView::from(&self.config)));
         let _ = self.config_tx.send(Arc::new(self.config.clone()));
         let desired = self.config.lan_desired_state();
         self.lan_desired_tx.send_if_modified(|current| {
@@ -203,8 +203,9 @@ impl DaemonRuntime {
             return RpcOutbound::err(id, err.to_string());
         }
         self.state.update(|s| {
-            s.pc_status = None;
-            s.connected_peer = None;
+            let status_changed = s.pc_status.take().is_some();
+            let peer_changed = s.connected_peer.take().is_some();
+            status_changed || peer_changed
         });
         self.apply_config_change().await;
         self.state_reply(id)
@@ -509,15 +510,12 @@ async fn handle_game_event(
             } else {
                 bridge_mgr.stop().await;
             }
+            let msg = stub_relay.then(|| ClientMessage::GameStarted(proc_info.game.clone()));
             let active_game = proc_info.game.clone();
             *current_proc = Some(proc_info);
-            state.update(|s| {
-                s.active_game = Some(active_game.clone());
-            });
-            if stub_relay {
-                let _ = control_tx
-                    .send(ClientMessage::GameStarted(active_game))
-                    .await;
+            state.update(|s| set_if_changed(&mut s.active_game, Some(active_game)));
+            if let Some(msg) = msg {
+                let _ = control_tx.send(msg).await;
             }
         }
         GameEvent::Heartbeat(proc_info) => {
@@ -528,19 +526,17 @@ async fn handle_game_event(
             } else {
                 bridge_mgr.stop().await;
             }
-            let game = proc_info.game.clone();
+            let msg = stub_relay.then(|| ClientMessage::GameHeartbeat(proc_info.game.clone()));
             *current_proc = Some(proc_info);
-            if stub_relay {
-                let _ = control_tx.try_send(ClientMessage::GameHeartbeat(game));
+            if let Some(msg) = msg {
+                let _ = control_tx.try_send(msg);
             }
         }
         GameEvent::Stopped => {
             info!("detected game exit");
             bridge_mgr.stop().await;
             *current_proc = None;
-            state.update(|s| {
-                s.active_game = None;
-            });
+            state.update(|s| s.active_game.take().is_some());
             if stub_relay {
                 let _ = control_tx.send(ClientMessage::GameStopped).await;
             }
