@@ -1,3 +1,4 @@
+use core::fmt;
 use std::path::{
     Component,
     Path,
@@ -10,6 +11,7 @@ use anyhow::{
     Result,
     bail,
 };
+use deck_discord_protocol::fs::is_file_async;
 use deck_discord_protocol::{
     DiscordAppId,
     GameInfo,
@@ -24,7 +26,67 @@ use tracing::{
 };
 
 use crate::config::StubMode;
-use crate::detectable::MatchedGame;
+use crate::detectable::StubTarget;
+
+/// Validated, sanitized relative executable path safe to join beneath a stub root directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelativeExePath(PathBuf);
+
+impl RelativeExePath {
+    /// Parses and sanitizes a relative executable path, rejecting traversal, absolute paths,
+    /// Windows drive prefixes, empty paths, and NUL bytes.
+    pub fn parse(raw: &str) -> Result<Self> {
+        if raw.contains('\0') {
+            bail!("relative path contains NUL byte");
+        }
+        let normalized = raw.replace('\\', "/");
+        let trimmed = normalized.trim();
+        if trimmed.is_empty() {
+            bail!("relative path is empty");
+        }
+        if trimmed.starts_with('/') {
+            bail!("absolute paths are not allowed: {raw}");
+        }
+        // Reject Windows drive prefixes like `C:/...` on all platforms.
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            bail!("drive-prefixed paths are not allowed: {raw}");
+        }
+
+        let mut clean = PathBuf::new();
+        for component in Path::new(trimmed).components() {
+            match component {
+                Component::Normal(seg) => clean.push(seg),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    bail!("unsafe path component in `{raw}`");
+                }
+            }
+        }
+        if clean.as_os_str().is_empty() {
+            bail!("relative path resolved to empty: {raw}");
+        }
+        Ok(Self(clean))
+    }
+
+    /// Borrows the sanitized relative [`Path`].
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Consumes this wrapper and returns the inner [`PathBuf`].
+    #[must_use]
+    pub fn into_path_buf(self) -> PathBuf {
+        self.0
+    }
+}
+
+impl fmt::Display for RelativeExePath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0.display())
+    }
+}
 
 /// Manages the lifecycle of the single active idle stub process.
 #[derive(Debug)]
@@ -43,6 +105,8 @@ struct ActiveStub {
     created_manifest: Option<PathBuf>,
     game_name: String,
     discord_app_id: Option<DiscordAppId>,
+    relative_exe_path: RelativeExePath,
+    arguments: Option<String>,
 }
 
 impl StubManager {
@@ -61,19 +125,8 @@ impl StubManager {
         }
     }
 
-    /// Returns the path of the currently running stub executable, if any.
-    #[must_use]
-    pub fn active_path(&self) -> Option<&Path> {
-        self.active.as_ref().map(|s| s.exe_path.as_path())
-    }
-
-    /// Returns the display name of the currently active stub game, if any.
-    #[must_use]
-    pub fn active_game_name(&self) -> Option<&str> {
-        self.active.as_ref().map(|s| s.game_name.as_str())
-    }
-
     /// Returns whether a stub child process is currently alive.
+    #[cfg(test)]
     pub async fn is_running(&mut self) -> bool {
         let Some(active) = self.active.as_mut() else {
             return false;
@@ -87,10 +140,17 @@ impl StubManager {
     }
 
     /// Spawns (or replaces) the idle stub process at the target relative path.
-    pub async fn start_stub(&mut self, matched: &MatchedGame, game: &GameInfo) -> Result<PathBuf> {
+    pub async fn start_stub(
+        &mut self,
+        game_name: &str,
+        target: &StubTarget,
+        game: &GameInfo,
+    ) -> Result<PathBuf> {
         if let Some(active) = self.active.as_mut()
-            && active.game_name == matched.name
-            && active.discord_app_id == matched.discord_app_id
+            && active.game_name == game_name
+            && active.discord_app_id == target.discord_app_id
+            && active.relative_exe_path == target.relative_exe_path
+            && active.arguments == target.arguments
             && matches!(active.child.try_wait(), Ok(None))
         {
             return Ok(active.exe_path.clone());
@@ -98,16 +158,10 @@ impl StubManager {
 
         self.stop_stub().await;
 
-        let Some(ref raw_rel_path) = matched.relative_exe_path else {
-            anyhow::bail!(
-                "matched game `{}` has no executable path for stub launching",
-                matched.name
-            );
-        };
         let stub_src = self.locate_stub_binary().await?;
-        let rel_path = sanitize_relative_path(raw_rel_path)?;
-        let (target_path, stop_root, created_manifest) =
-            self.prepare_target(&rel_path, game).await?;
+        let (target_path, stop_root, created_manifest) = self
+            .prepare_target(target.relative_exe_path.as_path(), game)
+            .await?;
 
         if let Some(parent) = target_path.parent() {
             tokio::fs::create_dir_all(parent)
@@ -126,7 +180,7 @@ impl StubManager {
         place_stub_binary(&stub_src, &target_path).await?;
 
         let mut cmd = Command::new(&target_path);
-        if let Some(ref raw_args) = matched.arguments {
+        if let Some(ref raw_args) = target.arguments {
             for arg in raw_args.split_whitespace() {
                 cmd.arg(arg);
             }
@@ -152,7 +206,7 @@ impl StubManager {
         };
 
         info!(
-            game = %matched.name,
+            game = %game_name,
             pid = ?child.id(),
             stub = %target_path.display(),
             "started stub process"
@@ -164,8 +218,10 @@ impl StubManager {
             exe_path: target_path,
             stop_root,
             created_manifest,
-            game_name: matched.name.clone(),
-            discord_app_id: matched.discord_app_id.clone(),
+            game_name: game_name.to_owned(),
+            discord_app_id: target.discord_app_id.clone(),
+            relative_exe_path: target.relative_exe_path.clone(),
+            arguments: target.arguments.clone(),
         });
         Ok(result_path)
     }
@@ -278,43 +334,7 @@ impl Drop for StubManager {
 /// Rejects empty paths, absolute paths, drive prefixes, parent directory (`..`)
 /// traversal, and NUL bytes.
 pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf> {
-    if raw.contains('\0') {
-        bail!("relative path contains NUL byte");
-    }
-    let normalized = raw.replace('\\', "/");
-    let trimmed = normalized.trim();
-    if trimmed.is_empty() {
-        bail!("relative path is empty");
-    }
-    if trimmed.starts_with('/') {
-        bail!("absolute paths are not allowed: {raw}");
-    }
-    // Reject Windows drive prefixes like `C:/...` on all platforms.
-    let bytes = trimmed.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        bail!("drive-prefixed paths are not allowed: {raw}");
-    }
-
-    let mut clean = PathBuf::new();
-    for component in Path::new(trimmed).components() {
-        match component {
-            Component::Normal(seg) => clean.push(seg),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                bail!("unsafe path component in `{raw}`");
-            }
-        }
-    }
-    if clean.as_os_str().is_empty() {
-        bail!("relative path resolved to empty: {raw}");
-    }
-    Ok(clean)
-}
-
-async fn is_file_async(path: &Path) -> bool {
-    tokio::fs::metadata(path)
-        .await
-        .is_ok_and(|meta| meta.is_file())
+    RelativeExePath::parse(raw).map(RelativeExePath::into_path_buf)
 }
 
 async fn place_stub_binary(src: &Path, dst: &Path) -> Result<()> {
@@ -392,8 +412,6 @@ fn escape_vdf(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    use crate::detectable::MatchSource;
 
     #[test]
     fn rejects_path_traversal_and_absolute_paths() {
@@ -425,12 +443,10 @@ mod tests {
 
         let stubs_root = dir.path().join("stubs");
         let mut manager = StubManager::new(stubs_root, StubMode::Isolated, Some(stub_bin));
-        let matched = MatchedGame {
-            discord_app_id: None,
-            name: "Test Game".to_owned(),
-            relative_exe_path: Some("testdir/testgame.exe".to_owned()),
+        let target = StubTarget {
+            relative_exe_path: RelativeExePath::parse("testdir/testgame.exe").expect("valid path"),
             arguments: Some("--mode=stub".to_owned()),
-            match_source: MatchSource::CustomMapping,
+            discord_app_id: None,
         };
         let game = GameInfo {
             app_id: None,
@@ -444,7 +460,7 @@ mod tests {
         };
 
         let spawned_path = manager
-            .start_stub(&matched, &game)
+            .start_stub("Test Game", &target, &game)
             .await
             .expect("spawn stub");
         assert!(

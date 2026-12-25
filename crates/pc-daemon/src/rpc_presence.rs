@@ -50,17 +50,28 @@ const STOP_TIMEOUT: Duration = Duration::from_millis(250);
 struct ActiveRpcPresence {
     discord_app_id: DiscordAppId,
     game_name: String,
+    started_at: u64,
     alive: Arc<AtomicBool>,
     cancel: CancellationToken,
     task: JoinHandle<()>,
+}
+
+#[derive(Debug, Default)]
+enum RpcState {
+    #[default]
+    Idle,
+    Paused {
+        discord_app_id: DiscordAppId,
+        started_at: u64,
+    },
+    Active(ActiveRpcPresence),
 }
 
 /// Manages a fallback Discord local IPC `SET_ACTIVITY` connection for detectable games
 /// that have no executable entries in Discord's catalog.
 #[derive(Debug, Default)]
 pub struct RpcPresenceManager {
-    active: Option<ActiveRpcPresence>,
-    pending_start: Option<(DiscordAppId, u64)>,
+    state: RpcState,
     nonce_counter: AtomicU64,
 }
 
@@ -69,8 +80,7 @@ impl RpcPresenceManager {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            active: None,
-            pending_start: None,
+            state: RpcState::Idle,
             nonce_counter: AtomicU64::new(1),
         }
     }
@@ -85,23 +95,14 @@ impl RpcPresenceManager {
         game_name: &str,
         discord_ipc_override: Option<&Path>,
     ) -> Result<()> {
-        if let Some(ref active) = self.active
+        if let RpcState::Active(ref active) = self.state
             && active.discord_app_id == *app_id
             && active.alive.load(Ordering::Acquire)
         {
             return Ok(());
         }
 
-        let started_at = match self.pending_start {
-            Some((ref prev_id, ts)) if prev_id == app_id => ts,
-            _ => {
-                let ts = now_unix_secs();
-                self.pending_start = Some((app_id.clone(), ts));
-                ts
-            }
-        };
-
-        self.stop_active_only().await;
+        let started_at = self.pause_and_reuse_start(app_id).await;
 
         let ipc = LocalDiscordIpc::connect(discord_ipc_override).await?;
         let (mut reader, mut writer) = ipc.into_split();
@@ -158,9 +159,10 @@ impl RpcPresenceManager {
             discord_app_id = %app_id,
             "started fallback Discord IPC activity"
         );
-        self.active = Some(ActiveRpcPresence {
+        self.state = RpcState::Active(ActiveRpcPresence {
             discord_app_id: app_id.clone(),
             game_name: game_name.to_owned(),
+            started_at,
             alive,
             cancel,
             task,
@@ -170,33 +172,66 @@ impl RpcPresenceManager {
 
     /// Pauses the fallback RPC activity because the game opened its own Discord SDK IPC channel.
     ///
-    /// Keeps `pending_start` intact so elapsed time stays continuous if the fallback resumes.
+    /// Keeps the original start timestamp intact so elapsed time stays continuous if fallback
+    /// resumes.
     pub async fn pause_for_sdk_ipc(&mut self) {
-        self.stop_active_only().await;
+        if let RpcState::Active(active) = core::mem::take(&mut self.state) {
+            let discord_app_id = active.discord_app_id.clone();
+            let started_at = active.started_at;
+            stop_task(active).await;
+            self.state = RpcState::Paused {
+                discord_app_id,
+                started_at,
+            };
+        }
     }
 
     /// Stops any active fallback RPC connection and forgets the tracked game start timestamp.
     pub async fn stop(&mut self) {
-        self.pending_start = None;
-        self.stop_active_only().await;
+        if let RpcState::Active(active) = core::mem::take(&mut self.state) {
+            stop_task(active).await;
+        }
     }
 
-    async fn stop_active_only(&mut self) {
-        if let Some(active) = self.active.take() {
-            active.cancel.cancel();
-            let _ = tokio::time::timeout(STOP_TIMEOUT, active.task).await;
-            info!(
-                game = %active.game_name,
-                discord_app_id = %active.discord_app_id,
-                "stopped fallback Discord IPC activity"
-            );
-        }
+    async fn pause_and_reuse_start(&mut self, app_id: &DiscordAppId) -> u64 {
+        let prev = core::mem::take(&mut self.state);
+        let started_at = match prev {
+            RpcState::Active(active) => {
+                let ts = if active.discord_app_id == *app_id {
+                    active.started_at
+                } else {
+                    now_unix_secs()
+                };
+                stop_task(active).await;
+                ts
+            }
+            RpcState::Paused {
+                discord_app_id,
+                started_at,
+            } if discord_app_id == *app_id => started_at,
+            RpcState::Idle | RpcState::Paused { .. } => now_unix_secs(),
+        };
+        self.state = RpcState::Paused {
+            discord_app_id: app_id.clone(),
+            started_at,
+        };
+        started_at
     }
 
     fn next_nonce(&self) -> String {
         let seq = self.nonce_counter.fetch_add(1, Ordering::Relaxed);
         format!("deck-discord-{seq}")
     }
+}
+
+async fn stop_task(active: ActiveRpcPresence) {
+    active.cancel.cancel();
+    let _ = tokio::time::timeout(STOP_TIMEOUT, active.task).await;
+    info!(
+        game = %active.game_name,
+        discord_app_id = %active.discord_app_id,
+        "stopped fallback Discord IPC activity"
+    );
 }
 
 async fn await_handshake_ready<R, W>(reader: &mut R, writer: &mut W) -> Result<()>

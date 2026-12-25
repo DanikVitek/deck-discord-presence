@@ -27,6 +27,7 @@ use tracing::{
 };
 
 use crate::config::CustomGameMapping;
+use crate::stub_manager::RelativeExePath;
 
 /// Official Discord detectable applications database endpoint.
 pub const DETECTABLE_API_URL: &str = "https://discord.com/api/v9/applications/detectable";
@@ -62,15 +63,30 @@ pub struct ThirdPartySku {
     pub id: Option<String>,
 }
 
+/// Validated launch specification for spawning an idle `deck-discord-stub` process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StubTarget {
+    pub relative_exe_path: RelativeExePath,
+    pub arguments: Option<String>,
+    pub discord_app_id: Option<DiscordAppId>,
+}
+
+/// Mutually exclusive presence strategy for a matched Discord game.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PresenceStrategy {
+    /// Launch `deck-discord-stub` at a validated relative executable path.
+    Stub(StubTarget),
+    /// Fall back to local Discord IPC `SET_ACTIVITY` using the official Discord application ID.
+    RpcFallback { discord_app_id: DiscordAppId },
+}
+
 /// Resolved Discord game match used by [`crate::StubManager`], [`crate::RpcPresenceManager`],
 /// and status reporting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchedGame {
-    pub discord_app_id: Option<DiscordAppId>,
     pub name: String,
-    pub relative_exe_path: Option<String>,
-    pub arguments: Option<String>,
     pub match_source: MatchSource,
+    pub strategy: PresenceStrategy,
 }
 
 /// Explains how a running Deck game was resolved.
@@ -275,13 +291,47 @@ impl DetectableDb {
     ) -> Option<MatchedGame> {
         if let Some(mapped) = find_custom_mapping(game, custom_mappings) {
             let norm_path = normalize_exe_path(&mapped.executable_path);
-            return Some(MatchedGame {
-                discord_app_id: mapped.discord_app_id.clone().map(DiscordAppId),
-                name: mapped.display_name.clone(),
-                relative_exe_path: (!norm_path.is_empty()).then_some(norm_path),
-                arguments: mapped.arguments.clone(),
-                match_source: MatchSource::CustomMapping,
-            });
+            let discord_app_id = mapped
+                .discord_app_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(|id| DiscordAppId(id.to_owned()));
+            if !norm_path.is_empty() {
+                match RelativeExePath::parse(&norm_path) {
+                    Ok(relative_exe_path) => {
+                        return Some(MatchedGame {
+                            name: mapped.display_name.clone(),
+                            match_source: MatchSource::CustomMapping,
+                            strategy: PresenceStrategy::Stub(StubTarget {
+                                relative_exe_path,
+                                arguments: mapped.arguments.clone(),
+                                discord_app_id,
+                            }),
+                        });
+                    }
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            game = %mapped.display_name,
+                            path = %mapped.executable_path,
+                            "custom mapping executable_path is invalid"
+                        );
+                    }
+                }
+            }
+            if let Some(discord_app_id) = discord_app_id {
+                return Some(MatchedGame {
+                    name: mapped.display_name.clone(),
+                    match_source: MatchSource::CustomMapping,
+                    strategy: PresenceStrategy::RpcFallback { discord_app_id },
+                });
+            }
+            warn!(
+                game = %mapped.display_name,
+                "custom mapping has neither a valid executable_path nor a discord_app_id"
+            );
+            return None;
         }
 
         let mut ipc_fallback: Option<MatchedGame> = None;
@@ -291,7 +341,7 @@ impl DetectableDb {
             && let Some(&idx) = self.by_steam_app_id.get(&app_id)
             && let Some(matched) = self.build_match(idx, pc_os, MatchSource::SteamAppId)
         {
-            if matched.relative_exe_path.is_some() {
+            if matches!(matched.strategy, PresenceStrategy::Stub(_)) {
                 return Some(matched);
             }
             ipc_fallback.get_or_insert(matched);
@@ -303,7 +353,7 @@ impl DetectableDb {
             if let Some(&idx) = self.by_exe_suffix.get(suffix)
                 && let Some(matched) = self.build_match(idx, pc_os, MatchSource::ExecutableSuffix)
             {
-                if matched.relative_exe_path.is_some() {
+                if matches!(matched.strategy, PresenceStrategy::Stub(_)) {
                     return Some(matched);
                 }
                 ipc_fallback.get_or_insert(matched);
@@ -315,7 +365,7 @@ impl DetectableDb {
         if let Some(&idx) = self.by_exe_basename.get(&norm_base)
             && let Some(matched) = self.build_match(idx, pc_os, MatchSource::ExecutableBasename)
         {
-            if matched.relative_exe_path.is_some() {
+            if matches!(matched.strategy, PresenceStrategy::Stub(_)) {
                 return Some(matched);
             }
             ipc_fallback.get_or_insert(matched);
@@ -326,7 +376,7 @@ impl DetectableDb {
         if let Some(&idx) = self.by_normalized_name.get(&norm_title)
             && let Some(matched) = self.build_match(idx, pc_os, MatchSource::TitleOrAlias)
         {
-            if matched.relative_exe_path.is_some() {
+            if matches!(matched.strategy, PresenceStrategy::Stub(_)) {
                 return Some(matched);
             }
             ipc_fallback.get_or_insert(matched);
@@ -345,22 +395,26 @@ impl DetectableDb {
         let app_id = (!app.id.trim().is_empty()).then(|| DiscordAppId(app.id.clone()));
         if let Some(exe) = select_executable(&app.executables, pc_os) {
             let norm = normalize_exe_path(&exe.name);
-            if !norm.is_empty() {
+            if !norm.is_empty()
+                && let Ok(relative_exe_path) = RelativeExePath::parse(&norm)
+            {
                 return Some(MatchedGame {
-                    discord_app_id: app_id,
                     name: app.name.clone(),
-                    relative_exe_path: Some(norm),
-                    arguments: exe.arguments.clone(),
                     match_source,
+                    strategy: PresenceStrategy::Stub(StubTarget {
+                        relative_exe_path,
+                        arguments: exe.arguments.clone(),
+                        discord_app_id: app_id,
+                    }),
                 });
             }
         }
         Some(MatchedGame {
-            discord_app_id: Some(app_id?),
             name: app.name.clone(),
-            relative_exe_path: None,
-            arguments: None,
             match_source,
+            strategy: PresenceStrategy::RpcFallback {
+                discord_app_id: app_id?,
+            },
         })
     }
 }
@@ -538,10 +592,11 @@ mod tests {
         let matched = db
             .resolve_game(&portal, OsKind::Linux, &custom)
             .expect("match portal 2");
-        assert_eq!(
-            matched.relative_exe_path.as_deref(),
-            Some("portal2/portal2_linux")
-        );
+        assert!(matches!(
+            matched.strategy,
+            PresenceStrategy::Stub(ref target)
+                if target.relative_exe_path.as_path() == Path::new("portal2/portal2_linux")
+        ));
         assert_eq!(matched.match_source, MatchSource::SteamAppId);
 
         let elden = GameInfo {
@@ -557,18 +612,20 @@ mod tests {
         let matched_linux = db
             .resolve_game(&elden, OsKind::Linux, &custom)
             .expect("match elden ring on linux via win32 fallback");
-        assert_eq!(
-            matched_linux.relative_exe_path.as_deref(),
-            Some("eldenring/game/eldenring.exe")
-        );
+        assert!(matches!(
+            matched_linux.strategy,
+            PresenceStrategy::Stub(ref target)
+                if target.relative_exe_path.as_path() == Path::new("eldenring/game/eldenring.exe")
+        ));
 
         let matched_win = db
             .resolve_game(&elden, OsKind::Windows, &custom)
             .expect("match elden ring on windows");
-        assert_eq!(
-            matched_win.relative_exe_path.as_deref(),
-            Some("eldenring/game/eldenring.exe")
-        );
+        assert!(matches!(
+            matched_win.strategy,
+            PresenceStrategy::Stub(ref target)
+                if target.relative_exe_path.as_path() == Path::new("eldenring/game/eldenring.exe")
+        ));
     }
 
     #[test]
@@ -598,11 +655,12 @@ mod tests {
             .resolve_game(&game, OsKind::Linux, &custom)
             .expect("match custom mapping");
         assert_eq!(matched.match_source, MatchSource::CustomMapping);
-        assert_eq!(matched.discord_app_id, Some(DiscordAppId("999".to_owned())));
-        assert_eq!(
-            matched.relative_exe_path.as_deref(),
-            Some("customdir/mygame.exe")
-        );
+        assert!(matches!(
+            matched.strategy,
+            PresenceStrategy::Stub(ref target)
+                if target.discord_app_id == Some(DiscordAppId("999".to_owned()))
+                    && target.relative_exe_path.as_path() == Path::new("customdir/mygame.exe")
+        ));
     }
 
     #[test]
@@ -633,10 +691,11 @@ mod tests {
             .resolve_game(&game, OsKind::Linux, &HashMap::new())
             .expect("match esoteric ebb as fallback");
         assert_eq!(
-            matched.discord_app_id,
-            Some(DiscordAppId("1428172026623037490".to_owned()))
+            matched.strategy,
+            PresenceStrategy::RpcFallback {
+                discord_app_id: DiscordAppId("1428172026623037490".to_owned()),
+            }
         );
-        assert_eq!(matched.relative_exe_path, None);
         assert_eq!(matched.match_source, MatchSource::SteamAppId);
     }
 
@@ -678,10 +737,11 @@ mod tests {
         let matched = db
             .resolve_game(&game, OsKind::Linux, &HashMap::new())
             .expect("match preferred entry");
-        assert_eq!(matched.discord_app_id, Some(DiscordAppId("200".to_owned())));
-        assert_eq!(
-            matched.relative_exe_path.as_deref(),
-            Some("shared/game.exe")
-        );
+        assert!(matches!(
+            matched.strategy,
+            PresenceStrategy::Stub(ref target)
+                if target.discord_app_id == Some(DiscordAppId("200".to_owned()))
+                    && target.relative_exe_path.as_path() == Path::new("shared/game.exe")
+        ));
     }
 }

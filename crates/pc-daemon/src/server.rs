@@ -40,7 +40,10 @@ use tracing::{
 };
 
 use crate::config::CustomGameMapping;
-use crate::detectable::DetectableDb;
+use crate::detectable::{
+    DetectableDb,
+    PresenceStrategy,
+};
 use crate::discord_ipc::LocalDiscordIpc;
 use crate::rpc_presence::RpcPresenceManager;
 use crate::state::DaemonState;
@@ -356,72 +359,70 @@ async fn apply_active_game(
     };
 
     let presence = if let Some(matched_game) = matched {
-        if matched_game.relative_exe_path.is_some() {
-            ctx.rpc_presence.lock().await.stop().await;
-            let start_result = ctx
-                .stub_manager
-                .lock()
-                .await
-                .start_stub(&matched_game, game)
-                .await;
-            match start_result {
-                Ok(path) => PcPresenceState::Stub {
-                    game_name: matched_game.name,
-                    discord_app_id: matched_game.discord_app_id,
-                    stub_path: path.display().to_string(),
-                },
-                Err(err) => {
-                    warn!(error = %err, game = %matched_game.name, "failed to launch stub process");
-                    PcPresenceState::LaunchFailed {
-                        game_name: matched_game.name,
-                        discord_app_id: matched_game.discord_app_id,
-                    }
-                }
-            }
-        } else if let Some(app_id) = matched_game.discord_app_id {
-            ctx.stub_manager.lock().await.stop_stub().await;
-            if has_sdk_ipc {
-                ctx.rpc_presence.lock().await.pause_for_sdk_ipc().await;
-                PcPresenceState::PausedForSdkIpc {
-                    game_name: matched_game.name,
-                    discord_app_id: app_id,
-                }
-            } else {
-                match ctx
-                    .rpc_presence
+        match matched_game.strategy {
+            PresenceStrategy::Stub(target) => {
+                ctx.rpc_presence.lock().await.stop().await;
+                let start_result = ctx
+                    .stub_manager
                     .lock()
                     .await
-                    .ensure_active(
-                        &app_id,
-                        &matched_game.name,
-                        ctx.discord_ipc_override.as_deref(),
-                    )
-                    .await
-                {
-                    Ok(()) => PcPresenceState::RpcFallback {
+                    .start_stub(&matched_game.name, &target, game)
+                    .await;
+                match start_result {
+                    Ok(path) => PcPresenceState::Stub {
                         game_name: matched_game.name,
-                        discord_app_id: app_id,
+                        discord_app_id: target.discord_app_id,
+                        stub_path: path.display().to_string(),
                     },
                     Err(err) => {
-                        warn!(
-                            error = %err,
-                            game = %matched_game.name,
-                            discord_app_id = %app_id,
-                            "failed to start fallback Discord IPC activity"
-                        );
+                        warn!(error = %err, game = %matched_game.name, "failed to launch stub process");
                         PcPresenceState::LaunchFailed {
                             game_name: matched_game.name,
-                            discord_app_id: Some(app_id),
+                            discord_app_id: target.discord_app_id,
                         }
                     }
                 }
             }
-        } else {
-            ctx.stub_manager.lock().await.stop_stub().await;
-            ctx.rpc_presence.lock().await.stop().await;
-            PcPresenceState::LaunchFailed {
-                game_name: matched_game.name,
-                discord_app_id: None,
+            PresenceStrategy::RpcFallback {
+                discord_app_id: app_id,
+            } => {
+                ctx.stub_manager.lock().await.stop_stub().await;
+                if has_sdk_ipc {
+                    ctx.rpc_presence.lock().await.pause_for_sdk_ipc().await;
+                    PcPresenceState::PausedForSdkIpc {
+                        game_name: matched_game.name,
+                        discord_app_id: app_id,
+                    }
+                } else {
+                    match ctx
+                        .rpc_presence
+                        .lock()
+                        .await
+                        .ensure_active(
+                            &app_id,
+                            &matched_game.name,
+                            ctx.discord_ipc_override.as_deref(),
+                        )
+                        .await
+                    {
+                        Ok(()) => PcPresenceState::RpcFallback {
+                            game_name: matched_game.name,
+                            discord_app_id: app_id,
+                        },
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                game = %matched_game.name,
+                                discord_app_id = %app_id,
+                                "failed to start fallback Discord IPC activity"
+                            );
+                            PcPresenceState::LaunchFailed {
+                                game_name: matched_game.name,
+                                discord_app_id: Some(app_id),
+                            }
+                        }
+                    }
+                }
             }
         }
     } else {

@@ -26,10 +26,15 @@ pub use config::{
 pub use detectable::{
     DetectableDb,
     MatchedGame,
+    PresenceStrategy,
+    StubTarget,
 };
 pub use rpc_presence::RpcPresenceManager;
 pub use state::{
     DaemonState,
     StatusSnapshot,
 };
-pub use stub_manager::StubManager;
+pub use stub_manager::{
+    RelativeExePath,
+    StubManager,
+};
