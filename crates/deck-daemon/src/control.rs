@@ -1,3 +1,5 @@
+use core::fmt;
+
 use deck_discord_protocol::AuthToken;
 use serde::ser::SerializeMap;
 use serde::{
@@ -23,11 +25,21 @@ pub struct ConfigPatch {
 }
 
 /// Parameters accepted by `pair_pc`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct PairParams {
     pub host: String,
     pub port: u16,
     pub pin: String,
+}
+
+impl fmt::Debug for PairParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairParams")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("pin", &"[redacted]")
+            .finish()
+    }
 }
 
 /// Parameters accepted by `connect_manual`.
@@ -59,23 +71,50 @@ pub struct RpcRequest {
     pub call: RpcCall,
 }
 
+/// Error returned when decoding an NDJSON [`RpcRequest`] line fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpcParseError {
+    /// Request identifier extracted prior to the parse failure, if present.
+    pub id: Option<u64>,
+    /// Human-readable parse error description.
+    pub message: String,
+}
+
+impl RpcParseError {
+    fn new(id: Option<u64>, message: impl Into<String>) -> Self {
+        Self {
+            id,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for RpcParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl core::error::Error for RpcParseError {}
+
 /// Parses a raw NDJSON line into a typed [`RpcRequest`].
 ///
-/// On error, returns `(Some(id), message)` whenever the line contained a valid numeric `id` so
+/// On error, populates [`RpcParseError::id`] whenever the line contained a valid numeric `id` so
 /// the caller can respond immediately instead of timing out the supervisor.
-pub fn parse_rpc_request(line: &str) -> Result<RpcRequest, (Option<u64>, String)> {
-    let value: Value = serde_json::from_str(line).map_err(|err| (None, err.to_string()))?;
+pub fn parse_rpc_request(line: &str) -> Result<RpcRequest, RpcParseError> {
+    let value: Value =
+        serde_json::from_str(line).map_err(|err| RpcParseError::new(None, err.to_string()))?;
     let obj = value
         .as_object()
-        .ok_or_else(|| (None, "RPC request must be a JSON object".to_owned()))?;
+        .ok_or_else(|| RpcParseError::new(None, "RPC request must be a JSON object"))?;
     let id = obj
         .get("id")
         .and_then(Value::as_u64)
-        .ok_or_else(|| (None, "RPC request missing numeric `id`".to_owned()))?;
+        .ok_or_else(|| RpcParseError::new(None, "RPC request missing numeric `id`"))?;
     let method = obj
         .get("method")
         .and_then(Value::as_str)
-        .ok_or_else(|| (Some(id), "RPC request missing string `method`".to_owned()))?;
+        .ok_or_else(|| RpcParseError::new(Some(id), "RPC request missing string `method`"))?;
     let params = obj
         .get("params")
         .cloned()
@@ -85,19 +124,27 @@ pub fn parse_rpc_request(line: &str) -> Result<RpcRequest, (Option<u64>, String)
         "get_state" => RpcCall::GetState,
         "discover_pcs" => RpcCall::DiscoverPcs,
         "pair_pc" => RpcCall::PairPc(
-            serde_json::from_value(params).map_err(|err| (Some(id), err.to_string()))?,
+            serde_json::from_value(params)
+                .map_err(|err| RpcParseError::new(Some(id), err.to_string()))?,
         ),
         "connect_manual" => RpcCall::ConnectManual(
-            serde_json::from_value(params).map_err(|err| (Some(id), err.to_string()))?,
+            serde_json::from_value(params)
+                .map_err(|err| RpcParseError::new(Some(id), err.to_string()))?,
         ),
         "unpair_pc" => RpcCall::UnpairPc,
         "update_config" => RpcCall::UpdateConfig(
-            serde_json::from_value(params).map_err(|err| (Some(id), err.to_string()))?,
+            serde_json::from_value(params)
+                .map_err(|err| RpcParseError::new(Some(id), err.to_string()))?,
         ),
         "refresh_pc_db" => RpcCall::RefreshPcDb,
         "get_launch_option_cmd" => RpcCall::GetLaunchOptionCmd,
         "shutdown" => RpcCall::Shutdown,
-        other => return Err((Some(id), format!("unknown method `{other}`"))),
+        other => {
+            return Err(RpcParseError::new(
+                Some(id),
+                format!("unknown method `{other}`"),
+            ));
+        }
     };
 
     Ok(RpcRequest { id, call })
@@ -184,7 +231,7 @@ mod tests {
 
         for (idx, raw) in cases.iter().enumerate() {
             let req = parse_rpc_request(raw).expect("valid rpc request");
-            assert_eq!(req.id, (idx + 1) as u64);
+            assert_eq!(req.id, u64::try_from(idx + 1).expect("index fits u64"));
         }
     }
 
@@ -192,15 +239,15 @@ mod tests {
     fn reports_id_on_malformed_method_or_params() {
         let err = parse_rpc_request(r#"{"id":42,"method":"unknown","params":{}}"#)
             .expect_err("unknown method");
-        assert_eq!(err.0, Some(42));
-        assert!(err.1.contains("unknown"));
+        assert_eq!(err.id, Some(42));
+        assert!(err.message.contains("unknown"));
 
         let err = parse_rpc_request(r#"{"id":43,"method":"pair_pc","params":{"host":"10.0.0.2"}}"#)
             .expect_err("missing params");
-        assert_eq!(err.0, Some(43));
+        assert_eq!(err.id, Some(43));
 
         let err = parse_rpc_request("not json").expect_err("invalid json");
-        assert_eq!(err.0, None);
+        assert_eq!(err.id, None);
     }
 
     #[test]

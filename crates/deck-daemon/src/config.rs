@@ -1,3 +1,4 @@
+use std::env;
 use std::path::Path;
 
 use anyhow::{
@@ -19,6 +20,7 @@ use serde::{
     Deserialize,
     Serialize,
 };
+use tokio::fs;
 
 /// Validated connection parameters for an active, paired PC relay daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,10 +152,11 @@ impl DeckConfig {
     }
 
     /// Loads `settings.json` from `settings_dir`, creating defaults if absent.
-    pub async fn load_or_create(settings_dir: &Path) -> Result<Self> {
+    pub async fn load_or_create(settings_dir: impl AsRef<Path>) -> Result<Self> {
+        let settings_dir = settings_dir.as_ref();
         let path = settings_dir.join("settings.json");
-        if tokio::fs::try_exists(&path).await? {
-            let text = tokio::fs::read_to_string(&path)
+        if fs::try_exists(&path).await? {
+            let text = fs::read_to_string(&path)
                 .await
                 .with_context(|| format!("failed to read {}", path.display()))?;
             let mut cfg: Self = serde_json::from_str(&text)
@@ -170,8 +173,9 @@ impl DeckConfig {
     }
 
     /// Persists `settings.json` atomically into `settings_dir` with owner-only permissions.
-    pub async fn save(&self, settings_dir: &Path) -> Result<()> {
-        tokio::fs::create_dir_all(settings_dir).await?;
+    pub async fn save(&self, settings_dir: impl AsRef<Path>) -> Result<()> {
+        let settings_dir = settings_dir.as_ref();
+        fs::create_dir_all(settings_dir).await?;
         let path = settings_dir.join("settings.json");
         let serialized = serde_json::to_vec_pretty(self)?;
         write_private_file(&path, &serialized)
@@ -181,10 +185,7 @@ impl DeckConfig {
 }
 
 async fn resolve_default_device_name() -> String {
-    if let Some(name) = std::env::var("HOSTNAME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-    {
+    if let Some(name) = env::var("HOSTNAME").ok().filter(|s| !s.trim().is_empty()) {
         return name;
     }
     read_etc_hostname()
@@ -193,7 +194,7 @@ async fn resolve_default_device_name() -> String {
 }
 
 fn default_device_name() -> String {
-    std::env::var("HOSTNAME")
+    env::var("HOSTNAME")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Steam Deck".to_owned())

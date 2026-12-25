@@ -7,6 +7,11 @@ use core::sync::atomic::{
     AtomicU32,
     Ordering,
 };
+use std::env;
+use std::fs::{
+    self as std_fs,
+    Permissions,
+};
 use std::os::unix::fs::{
     FileTypeExt,
     MetadataExt,
@@ -21,6 +26,7 @@ use std::sync::Arc;
 use anyhow::{
     Context,
     Result,
+    bail,
 };
 use deck_discord_protocol::{
     ChannelId,
@@ -28,6 +34,7 @@ use deck_discord_protocol::{
 };
 use hashbrown::HashMap;
 use parking_lot::Mutex;
+use tokio::fs;
 use tokio::io::{
     AsyncRead,
     AsyncReadExt,
@@ -39,6 +46,7 @@ use tokio::net::{
     UnixListener,
 };
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{
     debug,
@@ -92,6 +100,7 @@ impl IpcRegistry {
         }
         let id = ChannelId(self.next_id.fetch_add(1, Ordering::Relaxed));
         senders.insert(id, tx);
+        drop(senders);
         Some(id)
     }
 
@@ -146,12 +155,12 @@ pub fn default_unix_socket_path(runtime_dir_override: Option<&Path>) -> PathBuf 
     if let Some(dir) = runtime_dir_override {
         return dir.join("discord-ipc-0");
     }
-    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR")
+    if let Some(xdg) = env::var_os("XDG_RUNTIME_DIR")
         && !xdg.is_empty()
     {
         return PathBuf::from(xdg).join("discord-ipc-0");
     }
-    let uid = std::fs::metadata("/proc/self").map_or(1000, |meta| meta.uid());
+    let uid = std_fs::metadata("/proc/self").map_or(1000, |meta| meta.uid());
     PathBuf::from(format!("/run/user/{uid}/discord-ipc-0"))
 }
 
@@ -166,17 +175,17 @@ pub async fn run_ipc_listeners(
     shutdown: CancellationToken,
 ) -> Result<()> {
     if let Some(parent) = unix_socket_path.parent() {
-        tokio::fs::create_dir_all(parent)
+        fs::create_dir_all(parent)
             .await
             .with_context(|| format!("failed creating runtime directory {}", parent.display()))?;
     }
 
     // Only remove an existing path if it is actually a stale socket.
-    if let Ok(meta) = tokio::fs::symlink_metadata(&unix_socket_path).await {
+    if let Ok(meta) = fs::symlink_metadata(&unix_socket_path).await {
         if meta.file_type().is_socket() {
-            let _ = tokio::fs::remove_file(&unix_socket_path).await;
+            let _ = fs::remove_file(&unix_socket_path).await;
         } else {
-            anyhow::bail!(
+            bail!(
                 "refusing to overwrite non-socket file at {}",
                 unix_socket_path.display()
             );
@@ -189,8 +198,7 @@ pub async fn run_ipc_listeners(
             unix_socket_path.display()
         )
     })?;
-    let _ =
-        tokio::fs::set_permissions(&unix_socket_path, std::fs::Permissions::from_mode(0o600)).await;
+    let _ = fs::set_permissions(&unix_socket_path, Permissions::from_mode(0o600)).await;
 
     let bridge_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, bridge_port));
     let tcp_listener = TcpListener::bind(bridge_addr).await.with_context(|| {
@@ -205,9 +213,11 @@ pub async fn run_ipc_listeners(
     let sock_str = unix_socket_path.display().to_string();
     state.update(|s| set_if_changed(&mut s.ipc_socket_path, Some(sock_str)));
 
+    let mut clients = JoinSet::new();
     loop {
         tokio::select! {
             () = shutdown.cancelled() => break,
+            Some(_) = clients.join_next(), if !clients.is_empty() => {},
             accepted = unix_listener.accept() => {
                 match accepted {
                     Ok((stream, _)) => {
@@ -215,7 +225,7 @@ pub async fn run_ipc_listeners(
                         let tx = ipc_to_lan_tx.clone();
                         let st = Arc::clone(&state);
                         let tok = shutdown.child_token();
-                        tokio::spawn(handle_local_ipc_client(stream, reg, tx, st, tok));
+                        clients.spawn(handle_local_ipc_client(stream, reg, tx, st, tok));
                     },
                     Err(err) => warn!(error = %err, "Unix IPC socket accept error"),
                 }
@@ -228,7 +238,7 @@ pub async fn run_ipc_listeners(
                         let tx = ipc_to_lan_tx.clone();
                         let st = Arc::clone(&state);
                         let tok = shutdown.child_token();
-                        tokio::spawn(handle_local_ipc_client(stream, reg, tx, st, tok));
+                        clients.spawn(handle_local_ipc_client(stream, reg, tx, st, tok));
                     },
                     Err(err) => warn!(error = %err, "loopback IPC bridge accept error"),
                 }
@@ -237,7 +247,9 @@ pub async fn run_ipc_listeners(
     }
 
     registry.close_all();
-    let _ = tokio::fs::remove_file(&unix_socket_path).await;
+    clients.abort_all();
+    while clients.join_next().await.is_some() {}
+    let _ = fs::remove_file(&unix_socket_path).await;
     state.update(|s| {
         let sock_changed = s.ipc_socket_path.take().is_some();
         let count_changed = set_if_changed(&mut s.local_ipc_clients, 0);
@@ -282,7 +294,11 @@ async fn handle_local_ipc_client<S>(
             incoming = from_lan_rx.recv() => {
                 match incoming {
                     Some(bytes) => {
-                        if writer.write_all(&bytes).await.is_err() {
+                        let write_ok = tokio::select! {
+                            () = shutdown.cancelled() => false,
+                            res = writer.write_all(&bytes) => res.is_ok(),
+                        };
+                        if !write_ok {
                             break;
                         }
                         let _ = writer.flush().await;

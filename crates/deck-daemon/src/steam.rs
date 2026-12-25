@@ -55,7 +55,8 @@ pub struct SteamLibraryIndex {
 impl SteamLibraryIndex {
     /// Scans the user's Steam installation (including microSD / secondary libraries).
     #[must_use]
-    pub fn load_from_home(home: &Path) -> Self {
+    pub fn load_from_home(home: impl AsRef<Path>) -> Self {
+        let home = home.as_ref();
         let raw_roots = [
             home.join(".local/share/Steam"),
             home.join(".steam/steam"),
@@ -191,15 +192,15 @@ impl SteamLibraryIndex {
 }
 
 fn normalize_shortcut_path(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        out.push(if ch == '\\' {
-            '/'
-        } else {
-            ch.to_ascii_lowercase()
-        });
-    }
-    out
+    raw.chars()
+        .map(|ch| {
+            if ch == '\\' {
+                '/'
+            } else {
+                ch.to_ascii_lowercase()
+            }
+        })
+        .collect()
 }
 
 /// Extracts library root paths from Steam's `libraryfolders.vdf` text file.
@@ -226,7 +227,7 @@ pub fn parse_app_manifest_acf(content: &str) -> Option<SteamAppManifest> {
             return;
         }
         if key.eq_ignore_ascii_case("appid") {
-            app_id = value.trim().parse::<u32>().ok().map(SteamAppId);
+            app_id = value.parse::<SteamAppId>().ok();
         } else if key.eq_ignore_ascii_case("name") {
             name = Some(value.to_owned());
         } else if key.eq_ignore_ascii_case("installdir") {
@@ -243,8 +244,7 @@ pub fn parse_app_manifest_acf(content: &str) -> Option<SteamAppManifest> {
 
 /// Parses Steam's binary `shortcuts.vdf` to recover non-Steam game titles and exe paths.
 #[must_use]
-pub fn parse_shortcuts_vdf(bytes: &[u8]) -> Vec<NonSteamShortcut> {
-    let mut pos = 0;
+pub fn parse_shortcuts_vdf(mut rest: &[u8]) -> Vec<NonSteamShortcut> {
     let mut shortcuts = Vec::new();
     let mut in_shortcut = false;
     let mut app_name: Option<String> = None;
@@ -252,13 +252,12 @@ pub fn parse_shortcuts_vdf(bytes: &[u8]) -> Vec<NonSteamShortcut> {
     let mut start_dir: Option<String> = None;
     let mut depth = 0_usize;
 
-    while pos < bytes.len() {
-        let tag = bytes[pos];
-        pos += 1;
+    while let Some((&tag, after_tag)) = rest.split_first() {
+        rest = after_tag;
         match tag {
             0x00 => {
                 // Start of nested object map
-                if !skip_c_string(bytes, &mut pos) {
+                if !skip_c_string(&mut rest) {
                     break;
                 }
                 depth += 1;
@@ -271,10 +270,10 @@ pub fn parse_shortcuts_vdf(bytes: &[u8]) -> Vec<NonSteamShortcut> {
             }
             0x01 => {
                 // String value
-                let Some(key) = read_c_string_slice(bytes, &mut pos) else {
+                let Some(key) = read_c_string_slice(&mut rest) else {
                     break;
                 };
-                let Some(val) = read_c_string_slice(bytes, &mut pos) else {
+                let Some(val) = read_c_string_slice(&mut rest) else {
                     break;
                 };
                 if depth == 2 && in_shortcut {
@@ -289,17 +288,23 @@ pub fn parse_shortcuts_vdf(bytes: &[u8]) -> Vec<NonSteamShortcut> {
             }
             0x02 | 0x03 | 0x04 | 0x06 => {
                 // 32-bit integer, float, pointer, or color value
-                if !skip_c_string(bytes, &mut pos) || pos + 4 > bytes.len() {
+                if !skip_c_string(&mut rest) {
                     break;
                 }
-                pos += 4;
+                let Some((_, tail)) = rest.split_at_checked(4) else {
+                    break;
+                };
+                rest = tail;
             }
             0x07 | 0x0a => {
                 // 64-bit integer value
-                if !skip_c_string(bytes, &mut pos) || pos + 8 > bytes.len() {
+                if !skip_c_string(&mut rest) {
                     break;
                 }
-                pos += 8;
+                let Some((_, tail)) = rest.split_at_checked(8) else {
+                    break;
+                };
+                rest = tail;
             }
             0x08 => {
                 // End of object map
@@ -322,14 +327,14 @@ pub fn parse_shortcuts_vdf(bytes: &[u8]) -> Vec<NonSteamShortcut> {
     shortcuts
 }
 
-fn read_c_string_slice<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
-    let (slice, _) = bytes.get(*pos..)?.split_once(|&b| b == 0)?;
-    *pos += slice.len() + 1;
+fn read_c_string_slice<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let (slice, tail) = rest.split_once(|&b| b == 0)?;
+    *rest = tail;
     Some(slice)
 }
 
-fn skip_c_string(bytes: &[u8], pos: &mut usize) -> bool {
-    read_c_string_slice(bytes, pos).is_some()
+fn skip_c_string(rest: &mut &[u8]) -> bool {
+    read_c_string_slice(rest).is_some()
 }
 
 fn visit_vdf_kv_pairs(content: &str, mut f: impl FnMut(usize, &str, &str)) {

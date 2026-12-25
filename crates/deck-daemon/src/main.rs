@@ -1,8 +1,5 @@
-use std::borrow::Cow;
-use std::path::{
-    Path,
-    PathBuf,
-};
+use std::io;
+use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
@@ -36,11 +33,11 @@ struct Cli {
     standalone: bool,
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     // Always write tracing logs to stderr so stdout stays pure NDJSON for Decky.
     tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
+        .with_writer(io::stderr)
         .with_env_filter(
             EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| EnvFilter::new("info,deck_discord_deck=debug")),
@@ -50,22 +47,19 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let _ = cli.log_dir;
     let project_dirs = ProjectDirs::from("dev", "deck-discord-presence", "deck-discord-presence");
-    let settings_dir = cli.settings_dir.map_or_else(
-        || {
-            Cow::Borrowed(project_dirs.as_ref().map_or(
-                Path::new(".config/deck-discord-presence"),
-                ProjectDirs::config_dir,
-            ))
-        },
-        Cow::Owned,
-    );
+    let settings_dir = cli.settings_dir.unwrap_or_else(|| {
+        project_dirs.as_ref().map_or_else(
+            || PathBuf::from(".config/deck-discord-presence"),
+            |dirs| dirs.config_dir().to_path_buf(),
+        )
+    });
     let data_dir = project_dirs.as_ref().map_or_else(
-        || settings_dir.to_path_buf(),
-        |d| d.data_local_dir().to_path_buf(),
+        || settings_dir.clone(),
+        |dirs| dirs.data_local_dir().to_path_buf(),
     );
 
     run_daemon(DaemonOptions {
-        settings_dir: settings_dir.into_owned(),
+        settings_dir,
         plugin_dir: cli.plugin_dir,
         runtime_dir: cli.runtime_dir,
         data_dir,

@@ -1,5 +1,10 @@
-use core::fmt;
 use core::time::Duration;
+use core::{
+    fmt,
+    mem,
+};
+use std::env;
+use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{
     Path,
@@ -7,11 +12,19 @@ use std::path::{
 };
 use std::process::Stdio;
 
-use anyhow::Result;
+use anyhow::{
+    Result,
+    anyhow,
+    bail,
+};
 use deck_discord_protocol::fs::is_file_async;
 use tokio::process::{
     Child,
     Command,
+};
+use tokio::{
+    fs,
+    time,
 };
 use tracing::{
     debug,
@@ -19,6 +32,7 @@ use tracing::{
     warn,
 };
 
+use crate::err_chain;
 use crate::proc_watcher::DetectedProcess;
 
 const CONTAINER_FAST_EXIT_WINDOW: Duration = Duration::from_millis(100);
@@ -58,7 +72,7 @@ impl ProtonBridgeManager {
         if let Some(ref exe) = bridge_exe
             && let Err(err) = write_helper_script(&helper_script_path, exe, bridge_port).await
         {
-            warn!(error = %err, "failed to write optional proton-bridge.sh helper script");
+            warn!(error = %err_chain(&err), "failed to write optional proton-bridge.sh helper script");
         }
         Self {
             bridge_exe,
@@ -87,8 +101,10 @@ impl ProtonBridgeManager {
 
     /// Updates the helper script port if user changed `ipc_bridge_port`.
     pub async fn update_port(&self, bridge_port: u16) {
-        if let Some(exe) = self.bridge_exe.as_deref() {
-            let _ = write_helper_script(&self.helper_script_path, exe, bridge_port).await;
+        if let Some(exe) = self.bridge_exe.as_deref()
+            && let Err(err) = write_helper_script(&self.helper_script_path, exe, bridge_port).await
+        {
+            warn!(error = %err_chain(&err), "failed to update proton-bridge.sh port");
         }
     }
 
@@ -148,7 +164,7 @@ impl ProtonBridgeManager {
 
     /// Stops any active pipe-bridge subprocess.
     pub async fn stop(&mut self) {
-        match core::mem::take(&mut self.state) {
+        match mem::take(&mut self.state) {
             BridgeState::ContainerRunning { mut child, .. }
             | BridgeState::PrefixRunning { mut child, .. } => {
                 let _ = child.kill().await;
@@ -164,7 +180,7 @@ async fn spawn_for_game(
     bridge_port: u16,
 ) -> BridgeState {
     if let Ok(mut child) = try_spawn_in_container(detected, bridge_exe, bridge_port).await {
-        match tokio::time::timeout(CONTAINER_FAST_EXIT_WINDOW, child.wait()).await {
+        match time::timeout(CONTAINER_FAST_EXIT_WINDOW, child.wait()).await {
             Err(_) => {
                 info!(
                     game = %detected.game.name,
@@ -218,7 +234,7 @@ async fn spawn_runinprefix_state(
         Err(err) => {
             warn!(
                 game = %detected.game.name,
-                error = %err,
+                error = %err_chain(&err),
                 "could not auto-inject Proton pipe bridge; use the optional launch option if this game uses Discord SDK"
             );
             BridgeState::Failed {
@@ -234,7 +250,7 @@ async fn locate_bridge_exe(plugin_dir: Option<&Path>) -> Option<PathBuf> {
         candidates.push(dir.join("bin").join("deck-discord-pipe-bridge.exe"));
         candidates.push(dir.join("deck-discord-pipe-bridge.exe"));
     }
-    if let Ok(exe) = std::env::current_exe()
+    if let Ok(exe) = env::current_exe()
         && let Some(dir) = exe.parent()
     {
         candidates.push(dir.join("deck-discord-pipe-bridge.exe"));
@@ -255,8 +271,8 @@ async fn try_spawn_in_container(
     let app_id = detected
         .game
         .app_id
-        .ok_or_else(|| anyhow::anyhow!("missing SteamAppId"))?;
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+        .ok_or_else(|| anyhow!("missing SteamAppId"))?;
+    let home = env::var_os("HOME").map(PathBuf::from);
     let mut launcher = None;
     if let Some(home_dir) = home {
         for runtime in [
@@ -274,7 +290,7 @@ async fn try_spawn_in_container(
             }
         }
     }
-    let client_bin = launcher.ok_or_else(|| anyhow::anyhow!("launch client not found"))?;
+    let client_bin = launcher.ok_or_else(|| anyhow!("launch client not found"))?;
     let mut cmd = Command::new(client_bin);
     cmd.arg(format!("--bus-name=com.steampowered.App{app_id}"))
         .arg("--")
@@ -297,14 +313,14 @@ async fn try_spawn_runinprefix(
     let compat_data = detected
         .compat_data_path
         .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("missing STEAM_COMPAT_DATA_PATH"))?;
+        .ok_or_else(|| anyhow!("missing STEAM_COMPAT_DATA_PATH"))?;
     let proton_dir = detected
         .proton_dir
         .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("missing STEAM_COMPAT_TOOL_PATHS"))?;
+        .ok_or_else(|| anyhow!("missing STEAM_COMPAT_TOOL_PATHS"))?;
     let proton_bin = proton_dir.join("proton");
     if !is_file_async(&proton_bin).await {
-        anyhow::bail!("proton script not found at {}", proton_bin.display());
+        bail!("proton script not found at {}", proton_bin.display());
     }
 
     let mut cmd = Command::new(proton_bin);
@@ -313,7 +329,7 @@ async fn try_spawn_runinprefix(
         .env("STEAM_COMPAT_DATA_PATH", compat_data)
         .env(
             "STEAM_COMPAT_CLIENT_INSTALL_PATH",
-            std::env::var_os("HOME").map_or_else(
+            env::var_os("HOME").map_or_else(
                 || PathBuf::from("/home/deck/.local/share/Steam"),
                 |h| PathBuf::from(h).join(".local/share/Steam"),
             ),
@@ -346,7 +362,7 @@ async fn write_helper_script(
     bridge_port: u16,
 ) -> Result<()> {
     if let Some(parent) = script_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+        fs::create_dir_all(parent).await?;
     }
     let exe_lossy = bridge_exe.to_string_lossy();
     let quoted_exe = shell_single_quote(&exe_lossy);
@@ -365,8 +381,8 @@ async fn write_helper_script(
          fi\n\
          exec \"$@\"\n"
     );
-    tokio::fs::write(script_path, content).await?;
-    tokio::fs::set_permissions(script_path, std::fs::Permissions::from_mode(0o755)).await?;
+    fs::write(script_path, content).await?;
+    fs::set_permissions(script_path, Permissions::from_mode(0o755)).await?;
     Ok(())
 }
 

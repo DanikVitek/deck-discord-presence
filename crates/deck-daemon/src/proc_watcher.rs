@@ -1,5 +1,6 @@
 use core::cmp::Reverse;
 use core::time::Duration;
+use std::env;
 use std::fs::{
     self,
     File,
@@ -19,7 +20,14 @@ use tokio::sync::{
     mpsc,
     watch,
 };
-use tokio::task::JoinHandle;
+use tokio::task::{
+    self,
+    JoinHandle,
+};
+use tokio::time::{
+    self,
+    Instant,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::DeckConfig;
@@ -172,14 +180,14 @@ pub fn spawn_game_watcher(
 ) -> (mpsc::Receiver<GameEvent>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel::<GameEvent>(8);
     let handle = tokio::spawn(async move {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = env::var_os("HOME").map(PathBuf::from);
         let mut steam_index = match home {
             Some(ref home_dir) => {
                 Arc::new(SteamLibraryIndex::load_from_home_async(home_dir.clone()).await)
             }
             None => Arc::new(SteamLibraryIndex::default()),
         };
-        let mut last_refresh = tokio::time::Instant::now();
+        let mut last_refresh = Instant::now();
         let mut last_game_key: Option<(u32, Arc<str>)> = None;
 
         loop {
@@ -194,7 +202,7 @@ pub fn spawn_game_watcher(
                     }
                     true
                 },
-                () = tokio::time::sleep(poll) => false,
+                () = time::sleep(poll) => false,
             };
 
             let cfg = if woke_for_config {
@@ -208,7 +216,7 @@ pub fn spawn_game_watcher(
             {
                 steam_index =
                     Arc::new(SteamLibraryIndex::load_from_home_async(home_dir.clone()).await);
-                last_refresh = tokio::time::Instant::now();
+                last_refresh = Instant::now();
             }
 
             let scan_index = Arc::clone(&steam_index);
@@ -216,7 +224,7 @@ pub fn spawn_game_watcher(
             let current_hint = last_game_key
                 .as_ref()
                 .map(|(pid, exe_path)| (*pid, Arc::clone(exe_path)));
-            let detected = tokio::task::spawn_blocking(move || {
+            let detected = task::spawn_blocking(move || {
                 scan_running_game_with_hint(
                     &scan_index,
                     &scan_cfg.ignored_exes,
@@ -289,6 +297,7 @@ fn scan_running_game_with_hint(
 ) -> Option<DetectedProcess> {
     let entries = fs::read_dir("/proc").ok()?;
     let mut best: Option<DetectedProcess> = None;
+    let mut proc_path = PathBuf::with_capacity(32);
     let mut cmdline_buf = Vec::with_capacity(512);
     let mut environ_buf = Vec::with_capacity(2048);
     let mut cmdline_args = Vec::with_capacity(16);
@@ -302,8 +311,14 @@ fn scan_running_game_with_hint(
             continue;
         };
 
-        let proc_dir = entry.path();
-        if !read_file_into(&proc_dir.join("cmdline"), &mut cmdline_buf) {
+        proc_path.clear();
+        proc_path.push("/proc");
+        proc_path.push(pid_str);
+
+        proc_path.push("cmdline");
+        let has_cmdline = read_file_into(&proc_path, &mut cmdline_buf);
+        proc_path.pop();
+        if !has_cmdline {
             continue;
         }
         let arg_count = fill_proc_cmdline(&cmdline_buf, &mut cmdline_args);
@@ -316,7 +331,10 @@ fn scan_running_game_with_hint(
         let exe_link = if has_win_exe {
             None
         } else {
-            fs::read_link(proc_dir.join("exe")).ok()
+            proc_path.push("exe");
+            let link = fs::read_link(&proc_path).ok();
+            proc_path.pop();
+            link
         };
         let maybe_native_candidate = if has_win_exe {
             false
@@ -336,13 +354,19 @@ fn scan_running_game_with_hint(
             continue;
         }
 
-        let env = if read_file_into(&proc_dir.join("environ"), &mut environ_buf) {
+        proc_path.push("environ");
+        let env = if read_file_into(&proc_path, &mut environ_buf) {
             ProcessEnv::from_bytes(&environ_buf)
         } else {
             ProcessEnv::default()
         };
+        proc_path.pop();
+
         let exe_link = if has_win_exe {
-            fs::read_link(proc_dir.join("exe")).ok()
+            proc_path.push("exe");
+            let link = fs::read_link(&proc_path).ok();
+            proc_path.pop();
+            link
         } else {
             exe_link
         };
@@ -542,9 +566,8 @@ pub fn classify_process(
 fn parse_app_id_bytes(val: &[u8]) -> Option<SteamAppId> {
     core::str::from_utf8(val)
         .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .filter(|&id| id > 0)
-        .map(SteamAppId)
+        .and_then(|s| s.parse::<SteamAppId>().ok())
+        .filter(|id| id.0 > 0)
 }
 
 fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {

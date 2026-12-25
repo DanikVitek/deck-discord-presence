@@ -4,7 +4,6 @@ use deck_discord_protocol::{
     GameInfo,
     OsKind,
     PcStatusSnapshot,
-    ServerMessage,
 };
 use serde::{
     Deserialize,
@@ -162,11 +161,9 @@ impl DeckState {
         self.tx.send_if_modified(f);
     }
 
-    /// Applies an incoming [`ServerMessage::PcStatus`] update from the PC daemon.
-    pub fn apply_pc_status(&self, status: ServerMessage) {
-        if let ServerMessage::PcStatus(pc_status) = status {
-            self.update(|s| set_if_changed(&mut s.pc_status, Some(pc_status)));
-        }
+    /// Applies an incoming [`PcStatusSnapshot`] update from the PC daemon.
+    pub fn apply_pc_status(&self, pc_status: PcStatusSnapshot) {
+        self.update(|s| set_if_changed(&mut s.pc_status, Some(pc_status)));
     }
 }
 

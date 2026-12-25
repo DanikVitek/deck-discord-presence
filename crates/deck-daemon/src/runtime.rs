@@ -37,8 +37,10 @@ use crate::control::{
     PairParams,
     RpcCall,
     RpcOutbound,
+    RpcParseError,
     parse_rpc_request,
 };
+use crate::err_chain;
 use crate::ipc_listener::{
     IpcRegistry,
     default_unix_socket_path,
@@ -136,7 +138,7 @@ impl DaemonRuntime {
                     run_ipc_listeners(unix_socket_path, port, registry, ipc_tx, state, task_cancel)
                         .await
                 {
-                    warn!(error = %err, "Discord IPC listener exited");
+                    warn!(error = %err_chain(&err), "Discord IPC listener exited");
                 }
             });
             self.ipc_worker = Some(IpcWorker { port, cancel, task });
@@ -169,12 +171,12 @@ impl DaemonRuntime {
                 self.config.auth_token = Some(paired.auth_token);
                 self.config.enabled = true;
                 if let Err(err) = self.config.save(&self.settings_dir).await {
-                    return RpcOutbound::err(completion.id, err.to_string());
+                    return RpcOutbound::err(completion.id, format!("{err:#}"));
                 }
                 self.apply_config_change().await;
                 self.state_reply(completion.id)
             }
-            Err(err) => RpcOutbound::err(completion.id, err.to_string()),
+            Err(err) => RpcOutbound::err(completion.id, format!("{err:#}")),
         }
     }
 
@@ -188,7 +190,7 @@ impl DaemonRuntime {
         self.config.auth_token = Some(params.token);
         self.config.enabled = true;
         if let Err(err) = self.config.save(&self.settings_dir).await {
-            return RpcOutbound::err(id, err.to_string());
+            return RpcOutbound::err(id, format!("{err:#}"));
         }
         self.apply_config_change().await;
         self.state_reply(id)
@@ -200,7 +202,7 @@ impl DaemonRuntime {
         self.config.pc_os = None;
         self.config.auth_token = None;
         if let Err(err) = self.config.save(&self.settings_dir).await {
-            return RpcOutbound::err(id, err.to_string());
+            return RpcOutbound::err(id, format!("{err:#}"));
         }
         self.state.update(|s| {
             let status_changed = s.pc_status.take().is_some();
@@ -214,7 +216,7 @@ impl DaemonRuntime {
     async fn update_config(&mut self, id: u64, patch: ConfigPatch) -> RpcOutbound {
         apply_config_patch(&mut self.config, patch);
         if let Err(err) = self.config.save(&self.settings_dir).await {
-            return RpcOutbound::err(id, err.to_string());
+            return RpcOutbound::err(id, format!("{err:#}"));
         }
         self.apply_config_change().await;
         self.state_reply(id)
@@ -228,7 +230,7 @@ impl DaemonRuntime {
                     Ok(v) => RpcOutbound::ok(id, v),
                     Err(err) => RpcOutbound::err(id, err.to_string()),
                 },
-                Err(err) => RpcOutbound::err(id, err.to_string()),
+                Err(err) => RpcOutbound::err(id, format!("{err:#}")),
             };
             let _ = stdout_tx.send(reply).await;
         });
@@ -434,11 +436,14 @@ async fn run_stdin_loop(runtime: &mut DaemonRuntime, stdout_tx: &mpsc::Sender<Rp
                             break;
                         }
                     }
-                    Err((Some(id), msg)) => {
-                        let _ = stdout_tx.send(RpcOutbound::err(id, msg)).await;
+                    Err(RpcParseError {
+                        id: Some(id),
+                        message,
+                    }) => {
+                        let _ = stdout_tx.send(RpcOutbound::err(id, message)).await;
                     }
-                    Err((None, msg)) => {
-                        warn!(error = %msg, "ignoring malformed NDJSON line without id");
+                    Err(RpcParseError { id: None, message }) => {
+                        warn!(error = %message, "ignoring malformed NDJSON line without id");
                     }
                 }
             },
@@ -664,8 +669,14 @@ pub async fn run_daemon(options: DaemonOptions) -> Result<()> {
     if let Some(worker) = runtime.ipc_worker.take() {
         worker.cancel_and_wait().await;
     }
-    let _ = lan_task.await;
-    let _ = watcher_task.await;
-    let _ = event_loop_task.await;
+    if let Err(err) = lan_task.await {
+        warn!(error = %err, "LAN client task ended abnormally");
+    }
+    if let Err(err) = watcher_task.await {
+        warn!(error = %err, "process watcher task ended abnormally");
+    }
+    if let Err(err) = event_loop_task.await {
+        warn!(error = %err, "game event loop task ended abnormally");
+    }
     Ok(())
 }

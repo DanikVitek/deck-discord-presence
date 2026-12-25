@@ -1,4 +1,5 @@
 use core::net::{
+    IpAddr,
     Ipv4Addr,
     SocketAddr,
 };
@@ -22,10 +23,12 @@ use deck_discord_protocol::{
     auth,
     write_frame,
 };
+use hashbrown::HashSet;
 use serde::{
     Deserialize,
     Serialize,
 };
+use tokio::io::AsyncRead;
 use tokio::net::tcp::{
     OwnedReadHalf,
     OwnedWriteHalf,
@@ -38,8 +41,15 @@ use tokio::sync::{
     mpsc,
     watch,
 };
+use tokio::task::JoinHandle;
+use tokio::time::{
+    self,
+    Instant,
+    MissedTickBehavior,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{
+    debug,
     info,
     warn,
 };
@@ -48,6 +58,7 @@ use crate::config::{
     LanDesiredState,
     LanTarget,
 };
+use crate::err_chain;
 use crate::ipc_listener::IpcRegistry;
 use crate::state::{
     ConnectedPeer,
@@ -72,11 +83,11 @@ pub struct LanOutbound {
     pub ipc_rx: mpsc::Receiver<Frame>,
 }
 
-async fn read_server_control<R: tokio::io::AsyncRead + Unpin>(
+async fn read_server_control<R: AsyncRead + Unpin>(
     frame_reader: &mut FrameReader<R>,
     stage: &str,
 ) -> Result<ServerMessage> {
-    let frame = tokio::time::timeout(HANDSHAKE_TIMEOUT, frame_reader.read_frame())
+    let frame = time::timeout(HANDSHAKE_TIMEOUT, frame_reader.read_frame())
         .await
         .with_context(|| format!("timed out waiting for {stage}"))??
         .with_context(|| format!("PC closed connection before {stage}"))?;
@@ -100,7 +111,7 @@ fn check_protocol_version(peer_version: u16) -> Result<()> {
 pub struct DiscoveredPc {
     pub pc_id: String,
     pub hostname: String,
-    pub ip: String,
+    pub ip: IpAddr,
     pub tcp_port: u16,
     pub os: OsKind,
     pub pairing_open: bool,
@@ -128,16 +139,16 @@ pub async fn discover_pcs(discovery_port: u16, timeout: Duration) -> Result<Vec<
     socket.send_to(&probe, target).await?;
 
     let mut found = Vec::new();
-    let mut seen_ids = hashbrown::HashSet::new();
+    let mut seen_ids = HashSet::new();
     let mut buf = [0_u8; 2048];
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = Instant::now() + timeout;
 
     loop {
-        let now = tokio::time::Instant::now();
+        let now = Instant::now();
         if now >= deadline {
             break;
         }
-        let recv = tokio::time::timeout(deadline - now, socket.recv_from(&mut buf)).await;
+        let recv = time::timeout(deadline - now, socket.recv_from(&mut buf)).await;
         let Ok(Ok((len, peer))) = recv else {
             break;
         };
@@ -156,7 +167,7 @@ pub async fn discover_pcs(discovery_port: u16, timeout: Duration) -> Result<Vec<
             found.push(DiscoveredPc {
                 pc_id,
                 hostname,
-                ip: peer.ip().to_string(),
+                ip: peer.ip(),
                 tcp_port,
                 os,
                 pairing_open,
@@ -174,7 +185,7 @@ pub async fn pair_with_pc(
     pin: &str,
     device_name: &str,
 ) -> Result<PairSuccess> {
-    tokio::time::timeout(
+    time::timeout(
         PAIR_TIMEOUT,
         pair_with_pc_inner(host, port, pin, device_name),
     )
@@ -188,7 +199,7 @@ async fn pair_with_pc_inner(
     pin: &str,
     device_name: &str,
 ) -> Result<PairSuccess> {
-    let stream = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect((host, port)))
+    let stream = time::timeout(Duration::from_secs(8), TcpStream::connect((host, port)))
         .await
         .with_context(|| format!("timed out connecting to {host}:{port}"))?
         .with_context(|| format!("failed connecting to {host}:{port}"))?;
@@ -286,11 +297,11 @@ pub async fn run_connection_loop(
                 backoff_secs = 1;
             }
             Err(err) => {
-                warn!(error = %err, host = %target.host, port = target.port, "LAN relay session error");
+                warn!(error = %err_chain(&err), host = %target.host, port = target.port, "LAN relay session error");
                 reset_disconnected_state(
                     &state,
                     ConnectionState::Disconnected,
-                    Some(err.to_string()),
+                    Some(format!("{err:#}")),
                 );
             }
         }
@@ -351,7 +362,7 @@ async fn wait_backoff(
     outbound: &mut LanOutbound,
     shutdown: &CancellationToken,
 ) -> bool {
-    let sleep = tokio::time::sleep(Duration::from_secs(backoff_secs));
+    let sleep = time::sleep(Duration::from_secs(backoff_secs));
     tokio::pin!(sleep);
     loop {
         tokio::select! {
@@ -378,7 +389,7 @@ async fn connect_and_authenticate(
 ) -> Result<(FrameReader<OwnedReadHalf>, OwnedWriteHalf)> {
     let host = target.host.as_str();
     let port = target.port;
-    let stream = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect((host, port)))
+    let stream = time::timeout(Duration::from_secs(8), TcpStream::connect((host, port)))
         .await
         .with_context(|| format!("timed out connecting to {host}:{port}"))?
         .with_context(|| format!("failed connecting to {host}:{port}"))?;
@@ -429,7 +440,7 @@ async fn connect_and_authenticate(
 fn spawn_session_writer(
     mut writer: OwnedWriteHalf,
     cancel: CancellationToken,
-) -> (mpsc::Sender<Frame>, tokio::task::JoinHandle<()>) {
+) -> (mpsc::Sender<Frame>, JoinHandle<()>) {
     let (tx, mut rx) = mpsc::channel::<Frame>(256);
     let handle = tokio::spawn(async move {
         loop {
@@ -503,8 +514,8 @@ async fn run_session_io(
     outbound: &mut LanOutbound,
     shutdown: &CancellationToken,
 ) -> Result<SessionExit> {
-    let mut ping_interval = tokio::time::interval(Duration::from_secs(10));
-    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut ping_interval = time::interval(Duration::from_secs(10));
+    ping_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -544,10 +555,12 @@ async fn run_session_io(
                     return Ok(SessionExit::Disconnected);
                 };
                 match frame {
-                    Frame::Control(raw) => {
-                        if let Ok(msg) = serde_json::from_slice::<ServerMessage>(&raw) {
-                            state.apply_pc_status(msg);
+                    Frame::Control(raw) => match serde_json::from_slice::<ServerMessage>(&raw) {
+                        Ok(ServerMessage::PcStatus(pc_status)) => {
+                            state.apply_pc_status(pc_status);
                         }
+                        Ok(_) => {}
+                        Err(err) => debug!(error = %err, "ignoring malformed server control frame"),
                     },
                     Frame::IpcData { channel, payload } => {
                         if !registry.try_deliver(channel, payload) {
