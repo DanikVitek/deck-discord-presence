@@ -16,6 +16,7 @@ default-members = [
 
 [workspace.package]
 edition = "2024"
+rust-version = "1.101"
 version = "0.1.0"
 license = "MIT"
 repository = "https://github.com/DanikVitek/deck-discord-presence"
@@ -85,6 +86,11 @@ perf = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 unwrap_used = "deny"
 expect_used = "warn"
+significant_drop_tightening = "warn"
+redundant_clone = "warn"
+use_self = "warn"
+redundant_else = "warn"
+or_fun_call = "warn"
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
@@ -93,6 +99,7 @@ missing_panics_doc = "allow"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
+panic = "abort"
 strip = true
 trim-paths = "object"
 
