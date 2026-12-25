@@ -1,15 +1,10 @@
 //! Cross-platform system tray integration and desktop PIN notifications.
 
 pub mod icon;
-cfg_select! {
-    target_os = "linux" => {
-        pub mod linux;
-    }
-    target_os = "windows" => {
-        pub mod windows;
-    }
-    _ => {}
-}
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "windows")]
+pub mod windows;
 
 #[cfg(all(unix, not(target_os = "macos")))]
 use core::time::Duration;

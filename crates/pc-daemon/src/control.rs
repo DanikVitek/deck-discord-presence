@@ -32,26 +32,24 @@ use crate::state::{
 const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONTROL_LINE_LEN: u64 = 16 * 1024;
 
-cfg_select! {
-    unix => {
-        const CONTROL_SOCK_NAME: &str = "pc-control.sock";
-    }
-    windows => {
-        const CONTROL_PORT_FILE: &str = "pc-control.port";
+#[cfg(unix)]
+const CONTROL_SOCK_NAME: &str = "pc-control.sock";
 
-        #[derive(Debug, Clone, Serialize, Deserialize)]
-        struct ControlEndpointInfo {
-            port: u16,
-            secret: String,
-        }
+#[cfg(windows)]
+const CONTROL_PORT_FILE: &str = "pc-control.port";
 
-        #[derive(Debug, Clone, Serialize, Deserialize)]
-        struct AuthenticatedControlCommand {
-            secret: String,
-            command: ControlCommand,
-        }
-    }
-    _ => {}
+#[cfg(windows)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ControlEndpointInfo {
+    port: u16,
+    secret: String,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AuthenticatedControlCommand {
+    secret: String,
+    command: ControlCommand,
 }
 
 /// Local CLI → running daemon control commands.

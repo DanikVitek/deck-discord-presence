@@ -15,16 +15,10 @@ pub struct LocalDiscordIpc {
     stream: IpcStream,
 }
 
-cfg_select! {
-    unix => {
-        #[derive(Debug)]
-        struct IpcStream(tokio::net::UnixStream);
-    }
-    windows => {
-        #[derive(Debug)]
-        struct IpcStream(tokio::net::windows::named_pipe::NamedPipeClient);
-    }
-}
+#[cfg(unix)]
+type IpcStream = tokio::net::UnixStream;
+#[cfg(windows)]
+type IpcStream = tokio::net::windows::named_pipe::NamedPipeClient;
 
 impl LocalDiscordIpc {
     /// Connects asynchronously to the local Discord Unix domain socket.
@@ -68,9 +62,7 @@ impl LocalDiscordIpc {
 
         for path in candidates {
             if let Ok(stream) = tokio::net::UnixStream::connect(&path).await {
-                return Ok(Self {
-                    stream: IpcStream(stream),
-                });
+                return Ok(Self { stream });
             }
         }
         bail!("could not connect to local Discord IPC socket (is Discord running on this PC?)")
@@ -91,9 +83,7 @@ impl LocalDiscordIpc {
         for name in candidates {
             match tokio::net::windows::named_pipe::ClientOptions::new().open(&name) {
                 Ok(client) => {
-                    return Ok(Self {
-                        stream: IpcStream(client),
-                    });
+                    return Ok(Self { stream: client });
                 }
                 Err(err) => {
                     tracing::debug!(pipe = %name, error = %err, "Discord pipe candidate unavailable");
@@ -113,6 +103,6 @@ impl LocalDiscordIpc {
         impl AsyncRead + Unpin + Send + 'static,
         impl AsyncWrite + Unpin + Send + 'static,
     ) {
-        tokio::io::split(self.stream.0)
+        tokio::io::split(self.stream)
     }
 }
