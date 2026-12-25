@@ -1,12 +1,20 @@
+//! ASCII case-insensitive map keys compatible with `hashbrown` zero-allocation lookups.
+
+use core::fmt;
 use core::hash::{
     Hash,
     Hasher,
 };
 
 use hashbrown::Equivalent;
+use serde::{
+    Deserialize,
+    Serialize,
+};
 
 /// Owned string key compared and hashed ASCII-case-insensitively.
-#[derive(Debug, Clone, Eq)]
+#[derive(Debug, Clone, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct AsciiCaseInsensitiveKey(String);
 
 impl AsciiCaseInsensitiveKey {
@@ -20,6 +28,18 @@ impl AsciiCaseInsensitiveKey {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl AsRef<str> for AsciiCaseInsensitiveKey {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for AsciiCaseInsensitiveKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
@@ -64,8 +84,13 @@ impl Equivalent<AsciiCaseInsensitiveKey> for AsciiCaseInsensitiveRef<'_> {
 }
 
 fn hash_ascii_lowercase<H: Hasher>(value: &str, state: &mut H) {
-    for byte in value.bytes() {
-        state.write_u8(byte.to_ascii_lowercase());
+    const CHUNK_LEN: usize = 64;
+    let mut buf = [0_u8; CHUNK_LEN];
+    for chunk in value.as_bytes().chunks(CHUNK_LEN) {
+        for (dst, &src) in buf.iter_mut().zip(chunk) {
+            *dst = src.to_ascii_lowercase();
+        }
+        state.write(&buf[..chunk.len()]);
     }
     state.write_u8(0xff);
 }

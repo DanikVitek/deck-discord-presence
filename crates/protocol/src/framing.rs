@@ -1,3 +1,5 @@
+//! Length-prefixed binary framing for multiplexed control and Discord IPC streams.
+
 use std::io::{
     self,
     ErrorKind,
@@ -40,7 +42,9 @@ pub enum Frame {
     IpcOpen(ChannelId),
     /// Raw bytes relayed bidirectionally for an open `discord-ipc-0` channel.
     IpcData {
+        /// Multiplexed IPC channel identifier.
         channel: ChannelId,
+        /// Raw forwarded `discord-ipc-0` byte payload.
         payload: Vec<u8>,
     },
     /// Closes an open forwarded `discord-ipc-0` channel.
@@ -49,11 +53,19 @@ pub enum Frame {
 
 impl Frame {
     /// Encodes a [`ClientMessage`] into a control frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::Json`] if serialization fails.
     pub fn client_message(msg: &ClientMessage) -> Result<Self, ProtocolError> {
         Ok(Self::Control(serde_json::to_vec(msg)?))
     }
 
     /// Encodes a [`ServerMessage`] into a control frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::Json`] if serialization fails.
     pub fn server_message(msg: &ServerMessage) -> Result<Self, ProtocolError> {
         Ok(Self::Control(serde_json::to_vec(msg)?))
     }
@@ -61,8 +73,8 @@ impl Frame {
 
 /// Cancel-safe buffered reader for [`Frame`] messages over an [`AsyncRead`] stream.
 ///
-/// Unlike free `read_frame` calls, dropping an in-flight [`Self::read_frame`] future
-/// inside `tokio::select!` preserves all previously read bytes in `buf`.
+/// Dropping an in-flight [`Self::read_frame`] future inside `tokio::select!` preserves all
+/// previously read bytes in the internal buffer.
 #[derive(Debug)]
 pub struct FrameReader<R> {
     reader: R,
@@ -94,13 +106,23 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     ///
     /// This method is cancellation-safe: dropping the returned future before completion
     /// retains all already-read bytes for the next call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::Io`] on stream read errors, [`ProtocolError::FrameTooLarge`] if
+    /// the declared frame body exceeds [`MAX_FRAME_LEN`], [`ProtocolError::TruncatedFrame`] on
+    /// premature EOF or undersized channel bodies, or [`ProtocolError::UnknownFrameTag`] on
+    /// unrecognized tags.
     pub async fn read_frame(&mut self) -> Result<Option<Frame>, ProtocolError> {
         loop {
             let buffered = &self.buf[self.cursor..];
-            if buffered.len() >= 4 {
+            if let Some(&len_bytes) = buffered.first_chunk::<4>() {
+                let raw_len = u32::from_be_bytes(len_bytes);
                 let body_len =
-                    u32::from_be_bytes([buffered[0], buffered[1], buffered[2], buffered[3]])
-                        as usize;
+                    usize::try_from(raw_len).map_err(|_| ProtocolError::FrameTooLarge {
+                        len: usize::MAX,
+                        max: MAX_FRAME_LEN,
+                    })?;
                 if body_len > MAX_FRAME_LEN {
                     return Err(ProtocolError::FrameTooLarge {
                         len: body_len,
@@ -137,14 +159,14 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 if remaining == 0 {
                     return Ok(None);
                 }
-                let expected = if remaining >= 4 {
-                    let slice = &self.buf[self.cursor..self.cursor + 4];
-                    let body_len =
-                        u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
-                    HEADER_LEN.saturating_add(body_len)
-                } else {
-                    HEADER_LEN
-                };
+                let expected =
+                    self.buf[self.cursor..]
+                        .first_chunk::<4>()
+                        .map_or(HEADER_LEN, |&len_bytes| {
+                            let body_len = usize::try_from(u32::from_be_bytes(len_bytes))
+                                .unwrap_or(usize::MAX);
+                            HEADER_LEN.saturating_add(body_len)
+                        });
                 return Err(ProtocolError::TruncatedFrame {
                     expected,
                     actual: remaining,
@@ -155,6 +177,11 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
 }
 
 /// Writes a single frame to `writer` without allocating an intermediate staging buffer.
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::FrameTooLarge`] if the encoded body exceeds [`MAX_FRAME_LEN`], or
+/// [`ProtocolError::Io`] on underlying write/flush failures.
 pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &Frame,
@@ -241,9 +268,8 @@ fn decode_frame(tag: u8, body: &[u8]) -> Result<Frame, ProtocolError> {
 }
 
 fn read_channel_id(body: &[u8]) -> Result<ChannelId, ProtocolError> {
-    let bytes: [u8; 4] = body
-        .get(..4)
-        .and_then(|slice| slice.try_into().ok())
+    let &bytes = body
+        .first_chunk::<4>()
         .ok_or(ProtocolError::TruncatedFrame {
             expected: 4,
             actual: body.len(),
@@ -280,7 +306,7 @@ mod tests {
             mut self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
-        ) -> Poll<std::io::Result<()>> {
+        ) -> Poll<io::Result<()>> {
             if self.yield_once {
                 self.yield_once = false;
                 return Poll::Pending;

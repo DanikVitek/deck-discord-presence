@@ -190,11 +190,11 @@ async fn handle_config(config_path: &Path, action: ConfigAction) -> Result<()> {
         }
         ConfigAction::ShowToken => {
             let cfg = PcConfig::load_or_create(config_path).await?;
-            println!("{}", cfg.auth_token);
+            println!("{}", cfg.auth_token.as_str());
         }
         ConfigAction::ResetToken => {
             let mut cfg = PcConfig::load_or_create(config_path).await?;
-            cfg.auth_token = auth::generate_token_hex();
+            cfg.auth_token = auth::generate_token();
             cfg.save(config_path).await?;
             println!("Auth token rotated. Re-pair your Steam Deck to reconnect.");
         }

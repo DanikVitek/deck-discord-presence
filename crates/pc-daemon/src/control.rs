@@ -42,13 +42,13 @@ const CONTROL_PORT_FILE: &str = "pc-control.port";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ControlEndpointInfo {
     port: u16,
-    secret: String,
+    secret: deck_discord_protocol::AuthToken,
 }
 
 #[cfg(windows)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AuthenticatedControlCommand {
-    secret: String,
+    secret: deck_discord_protocol::AuthToken,
     command: ControlCommand,
 }
 
@@ -134,7 +134,7 @@ pub async fn send_command(runtime_dir: &Path, cmd: &ControlCommand) -> Result<Co
                 .await
                 .context("failed connecting to running deck-discord-pc control port")?;
             let wrapped = AuthenticatedControlCommandRef {
-                secret: &info.secret,
+                secret: info.secret.as_str(),
                 command: cmd,
             };
             exchange_json_line(stream, &wrapped).await
@@ -263,12 +263,10 @@ async fn handle_client(
 #[cfg(windows)]
 async fn handle_windows_client(
     stream: tokio::net::TcpStream,
-    expected_secret: Arc<str>,
+    expected_secret: Arc<deck_discord_protocol::AuthToken>,
     state: Arc<DaemonState>,
     actions_tx: mpsc::Sender<ControlAction>,
 ) {
-    use subtle::ConstantTimeEq;
-
     let (reader, writer) = tokio::io::split(stream);
     let Ok(line) = read_bounded_line(reader).await else {
         return;
@@ -278,12 +276,7 @@ async fn handle_windows_client(
     }
     let reply = match serde_json::from_str::<AuthenticatedControlCommand>(line.trim()) {
         Ok(wrapped) => {
-            let ok = wrapped
-                .secret
-                .as_bytes()
-                .ct_eq(expected_secret.as_bytes())
-                .into();
-            if ok {
+            if wrapped.secret == *expected_secret {
                 execute_command(wrapped.command, &state, &actions_tx).await
             } else {
                 ControlReply::Error {
@@ -350,7 +343,7 @@ async fn run_windows_control_server(
     tokio::fs::create_dir_all(runtime_dir).await?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
-    let secret = deck_discord_protocol::auth::generate_token_hex();
+    let secret = deck_discord_protocol::auth::generate_token();
     let info = ControlEndpointInfo {
         port,
         secret: secret.clone(),
@@ -360,7 +353,7 @@ async fn run_windows_control_server(
     deck_discord_protocol::fs::write_private_file(&port_path, &encoded)
         .await
         .with_context(|| format!("failed to write {}", port_path.display()))?;
-    let secret_arc: Arc<str> = Arc::from(secret);
+    let secret_arc = Arc::new(secret);
     debug!(port, "PC local control endpoint listening");
 
     loop {

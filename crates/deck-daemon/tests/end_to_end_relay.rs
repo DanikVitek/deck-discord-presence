@@ -36,6 +36,7 @@ use deck_discord_pc::server::{
 use deck_discord_pc::state::DaemonState;
 use deck_discord_pc::stub_manager::StubManager;
 use deck_discord_protocol::{
+    AuthToken,
     ClientMessage,
     Frame,
     FrameReader,
@@ -235,7 +236,7 @@ async fn spawn_test_pc(
         "pc-test".to_owned(),
         "test-pc".to_owned(),
         port,
-        TEST_TOKEN.to_owned(),
+        AuthToken::from(TEST_TOKEN),
         db.len(),
         false,
     );
@@ -266,7 +267,7 @@ async fn spawn_test_pc(
 async fn spawn_connected_deck(
     tmp: &Path,
     pc_port: u16,
-    auth_token: String,
+    auth_token: AuthToken,
     enable_ipc: bool,
     ipc_channel_cap: usize,
     shutdown: &CancellationToken,
@@ -544,7 +545,7 @@ async fn connect_raw_authenticated_session(
         anyhow::bail!("expected Hello message");
     };
 
-    let response_hmac_hex = auth::compute_auth_hmac_hex(TEST_TOKEN, &nonce_hex)?;
+    let response_hmac_hex = auth::compute_auth_hmac_hex(&AuthToken::from(TEST_TOKEN), &nonce_hex)?;
     let auth_msg = ClientMessage::AuthResponse {
         device_name: device_name.to_owned(),
         response_hmac_hex,
@@ -919,7 +920,7 @@ async fn stalled_ipc_channel_closes_without_blocking_other_channels() {
     let mut deck = spawn_connected_deck(
         tmp.path(),
         pc.port,
-        TEST_TOKEN.to_owned(),
+        AuthToken::from(TEST_TOKEN),
         true,
         256,
         &shutdown,
@@ -987,7 +988,7 @@ async fn rpc_fallback_pauses_on_sdk_ipc_and_resumes_immediately_on_close() {
     let mut deck = spawn_connected_deck(
         tmp.path(),
         pc.port,
-        TEST_TOKEN.to_owned(),
+        AuthToken::from(TEST_TOKEN),
         true,
         64,
         &shutdown,

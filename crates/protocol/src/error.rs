@@ -1,3 +1,5 @@
+//! Error types returned by wire-protocol framing, discovery, and authentication routines.
+
 use std::io;
 
 use thiserror::Error;
@@ -15,11 +17,21 @@ pub enum ProtocolError {
 
     /// Incoming frame exceeded [`crate::MAX_FRAME_LEN`].
     #[error("frame payload length {len} exceeds maximum {max}")]
-    FrameTooLarge { len: usize, max: usize },
+    FrameTooLarge {
+        /// Frame length declared on the wire.
+        len: usize,
+        /// Maximum permitted payload length.
+        max: usize,
+    },
 
     /// Incoming frame had a shorter body than its tag required.
     #[error("truncated frame body: expected at least {expected} bytes, got {actual}")]
-    TruncatedFrame { expected: usize, actual: usize },
+    TruncatedFrame {
+        /// Minimum number of bytes required for the header or body.
+        expected: usize,
+        /// Actual number of bytes received before EOF.
+        actual: usize,
+    },
 
     /// Incoming frame carried an unrecognized tag byte.
     #[error("unknown frame tag: {0:#04x}")]

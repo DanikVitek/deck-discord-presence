@@ -12,6 +12,7 @@ use anyhow::{
 };
 use deck_discord_protocol::discovery::DiscoverPacket;
 use deck_discord_protocol::{
+    AuthToken,
     ClientMessage,
     Frame,
     FrameReader,
@@ -110,7 +111,7 @@ pub struct DiscoveredPc {
 pub struct PairSuccess {
     pub pc_hostname: String,
     pub pc_os: OsKind,
-    pub auth_token: String,
+    pub auth_token: AuthToken,
 }
 
 /// Broadcasts a UDP discovery probe on the LAN and gathers responding PC daemons.

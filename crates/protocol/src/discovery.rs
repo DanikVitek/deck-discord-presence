@@ -1,3 +1,5 @@
+//! UDP LAN auto-discovery probe and announcement packets.
+
 use serde::{
     Deserialize,
     Serialize,
@@ -14,15 +16,25 @@ pub const DISCOVERY_MAGIC: &str = "deck-discord-presence/v1";
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DiscoverPacket {
     /// Broadcast request sent by the Steam Deck looking for PC daemons.
-    Probe { magic: String },
+    Probe {
+        /// Protocol magic string matching [`DISCOVERY_MAGIC`].
+        magic: String,
+    },
     /// Reply sent by a PC daemon describing how to connect and whether pairing is open.
     Announce {
+        /// Protocol magic string matching [`DISCOVERY_MAGIC`].
         magic: String,
+        /// Stable PC daemon identifier.
         pc_id: String,
+        /// Display hostname of the PC.
         hostname: String,
+        /// Operating system of the PC.
         os: OsKind,
+        /// TCP port the PC relay server listens on.
         tcp_port: u16,
+        /// Wire protocol version supported by the PC daemon.
         protocol_version: u16,
+        /// Whether a temporary pairing window is currently open.
         pairing_open: bool,
     },
 }
@@ -37,11 +49,21 @@ impl DiscoverPacket {
     }
 
     /// Serializes the packet to JSON bytes for UDP transmission.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::Json`] if serialization fails.
     pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
         Ok(serde_json::to_vec(self)?)
     }
 
     /// Deserializes a JSON UDP datagram and verifies the protocol magic string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::Json`] if `bytes` is not valid packet JSON, or
+    /// [`ProtocolError::InvalidDiscoveryMagic`] if the magic string does not match
+    /// [`DISCOVERY_MAGIC`].
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
         let packet: Self = serde_json::from_slice(bytes)?;
         let magic = match &packet {

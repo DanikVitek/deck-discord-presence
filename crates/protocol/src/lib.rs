@@ -1,6 +1,8 @@
 //! Shared wire protocol, LAN discovery packets, framing, and authentication
 //! primitives for the Steam Deck → PC Discord activity relay.
 
+#![warn(missing_docs, clippy::missing_errors_doc)]
+
 pub mod auth;
 pub mod discovery;
 pub mod error;
@@ -21,6 +23,7 @@ pub use messages::{
     ServerMessage,
 };
 pub use types::{
+    AuthToken,
     ChannelId,
     DiscordAppId,
     GameInfo,

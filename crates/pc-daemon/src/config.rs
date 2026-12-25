@@ -12,6 +12,7 @@ use deck_discord_protocol::fs::{
     write_private_file,
 };
 use deck_discord_protocol::{
+    AuthToken,
     DEFAULT_DISCOVERY_PORT,
     DEFAULT_TCP_PORT,
     auth,
@@ -68,7 +69,7 @@ pub struct PcConfig {
     /// Whether to respond to LAN UDP discovery broadcasts.
     pub enable_discovery: bool,
     /// Shared secret token issued to paired Steam Decks (256-bit hex).
-    pub auth_token: String,
+    pub auth_token: AuthToken,
     /// Seconds without a heartbeat before an active game stub is terminated.
     pub heartbeat_timeout_secs: u64,
     /// Stub storage strategy (isolated by default, opt-in Steam library).
@@ -97,7 +98,7 @@ impl Default for PcConfig {
             tcp_port: DEFAULT_TCP_PORT,
             discovery_port: DEFAULT_DISCOVERY_PORT,
             enable_discovery: true,
-            auth_token: auth::generate_token_hex(),
+            auth_token: auth::generate_token(),
             heartbeat_timeout_secs: 15,
             stub_mode: StubMode::Isolated,
             stub_binary_override: None,

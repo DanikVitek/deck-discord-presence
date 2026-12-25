@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use deck_discord_protocol::{
+    AuthToken,
     OsKind,
     PcPresenceState,
     PcStatusSnapshot,
@@ -98,7 +99,7 @@ pub struct DaemonState {
     pc_hostname: String,
     pc_os: OsKind,
     tcp_port: u16,
-    auth_token: String,
+    auth_token: AuthToken,
     pairing: Mutex<Option<PairingWindow>>,
     db_generation: AtomicU64,
     tx: watch::Sender<StatusSnapshot>,
@@ -111,7 +112,7 @@ impl DaemonState {
         pc_id: String,
         pc_hostname: String,
         tcp_port: u16,
-        auth_token: String,
+        auth_token: AuthToken,
         detectable_db_count: usize,
         autostart_enabled: bool,
     ) -> Arc<Self> {
@@ -242,7 +243,7 @@ impl DaemonState {
 
     /// Returns the currently configured shared auth token without locking.
     #[must_use]
-    pub fn auth_token(&self) -> &str {
+    pub const fn auth_token(&self) -> &AuthToken {
         &self.auth_token
     }
 
@@ -261,7 +262,7 @@ impl DaemonState {
     }
 
     /// Verifies a pairing PIN against the active window, enforcing rate limits.
-    pub fn verify_pairing_pin(&self, candidate: &str) -> Result<String, &'static str> {
+    pub fn verify_pairing_pin(&self, candidate: &str) -> Result<AuthToken, &'static str> {
         let mut pairing = self.pairing.lock();
         let mut result = Err("pairing window is not open on the PC");
         self.tx.send_if_modified(|snap| {
@@ -337,7 +338,7 @@ mod tests {
             "pc-1".to_owned(),
             "host".to_owned(),
             48721,
-            "tok".to_owned(),
+            AuthToken::from("tok"),
             10,
             false,
         );
@@ -353,7 +354,7 @@ mod tests {
         assert!(state.verify_pairing_pin(&pin).is_err());
 
         let pin2 = state.open_pairing_window(Duration::from_secs(60));
-        assert_eq!(state.verify_pairing_pin(&pin2), Ok("tok".to_owned()));
+        assert_eq!(state.verify_pairing_pin(&pin2), Ok(AuthToken::from("tok")));
         assert!(state.snapshot().pairing.is_none());
     }
 
@@ -363,7 +364,7 @@ mod tests {
             "pc-1".to_owned(),
             "host".to_owned(),
             48721,
-            "tok".to_owned(),
+            AuthToken::from("tok"),
             10,
             false,
         );
@@ -384,7 +385,7 @@ mod tests {
             "pc-1".to_owned(),
             "host".to_owned(),
             48721,
-            "tok".to_owned(),
+            AuthToken::from("tok"),
             10,
             false,
         );

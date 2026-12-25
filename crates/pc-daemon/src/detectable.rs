@@ -279,14 +279,14 @@ impl DetectableDb {
             .context("detectable DB parse task failed")??;
         let db_path = cache_dir.join("detectable.json");
         let meta_path = cache_dir.join("detectable.meta.json");
-        write_atomic_file(&db_path, &bytes, false)
+        write_atomic_file(&db_path, &bytes)
             .await
             .with_context(|| format!("failed writing {}", db_path.display()))?;
         let meta = CacheMeta {
             fetched_at_unix_secs: now_unix_secs(),
         };
         let meta_bytes = serde_json::to_vec(&meta)?;
-        write_atomic_file(&meta_path, &meta_bytes, false)
+        write_atomic_file(&meta_path, &meta_bytes)
             .await
             .with_context(|| format!("failed writing {}", meta_path.display()))?;
         info!(count = db.len(), path = %db_path.display(), "refreshed Discord detectable DB");

@@ -9,6 +9,7 @@ use deck_discord_protocol::fs::{
     write_private_file,
 };
 use deck_discord_protocol::{
+    AuthToken,
     DEFAULT_DISCOVERY_PORT,
     DEFAULT_IPC_BRIDGE_PORT,
     DEFAULT_TCP_PORT,
@@ -24,7 +25,7 @@ use serde::{
 pub struct LanTarget {
     pub host: String,
     pub port: u16,
-    pub token: String,
+    pub token: AuthToken,
     pub device_name: String,
 }
 
@@ -69,7 +70,7 @@ pub struct DeckConfig {
     pub pc_os: Option<OsKind>,
     /// Shared 256-bit hex authentication token obtained during PIN pairing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auth_token: Option<String>,
+    pub auth_token: Option<AuthToken>,
     /// Friendly device name reported to the PC daemon.
     pub device_name: String,
     /// Loopback TCP port on `127.0.0.1` for the Proton named-pipe bridge.
@@ -119,7 +120,7 @@ impl DeckConfig {
     #[must_use]
     pub fn is_paired(&self) -> bool {
         self.pc_host.as_deref().is_some_and(|h| !h.is_empty())
-            && self.auth_token.as_deref().is_some_and(|t| !t.is_empty())
+            && self.auth_token.as_ref().is_some_and(|t| !t.is_empty())
     }
 
     /// Derives the desired LAN connection state from this configuration.
@@ -129,12 +130,12 @@ impl DeckConfig {
             return LanDesiredState::Disabled;
         }
         if let Some(host) = self.pc_host.as_deref().filter(|h| !h.is_empty())
-            && let Some(token) = self.auth_token.as_deref().filter(|t| !t.is_empty())
+            && let Some(token) = self.auth_token.as_ref().filter(|t| !t.is_empty())
         {
             return LanDesiredState::Connect(LanTarget {
                 host: host.to_owned(),
                 port: self.pc_port,
-                token: token.to_owned(),
+                token: token.clone(),
                 device_name: self.device_name.clone(),
             });
         }

@@ -1,3 +1,4 @@
+use deck_discord_protocol::AuthToken;
 use serde::ser::SerializeMap;
 use serde::{
     Deserialize,
@@ -34,7 +35,7 @@ pub struct PairParams {
 pub struct ManualConnectParams {
     pub host: String,
     pub port: u16,
-    pub token: String,
+    pub token: AuthToken,
 }
 
 /// Typed NDJSON RPC method decoded from Decky `main.py`.
