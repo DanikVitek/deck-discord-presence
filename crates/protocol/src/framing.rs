@@ -17,6 +17,10 @@ const TAG_CONTROL: u8 = 0x01;
 const TAG_IPC_OPEN: u8 = 0x02;
 const TAG_IPC_DATA: u8 = 0x03;
 const TAG_IPC_CLOSE: u8 = 0x04;
+const HEADER_LEN: usize = 5;
+const READ_CHUNK_LEN: usize = 8192;
+const DEFAULT_BUF_CAP: usize = 16 * 1024;
+const MAX_IDLE_BUF_CAP: usize = 64 * 1024;
 
 /// Length-prefixed binary frame multiplexed over the LAN TCP connection.
 ///
@@ -49,6 +53,100 @@ impl Frame {
     }
 }
 
+/// Cancel-safe buffered reader for [`Frame`] messages over an [`AsyncRead`] stream.
+///
+/// Unlike free `read_frame` calls, dropping an in-flight [`Self::read_frame`] future
+/// inside `tokio::select!` preserves all previously read bytes in `buf`.
+#[derive(Debug)]
+pub struct FrameReader<R> {
+    reader: R,
+    buf: Vec<u8>,
+    cursor: usize,
+}
+
+impl<R> FrameReader<R> {
+    /// Wraps `reader` with a reusable internal frame buffer.
+    #[must_use]
+    pub fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buf: Vec::with_capacity(DEFAULT_BUF_CAP),
+            cursor: 0,
+        }
+    }
+
+    /// Consumes this reader and returns the underlying stream.
+    #[must_use]
+    pub fn into_inner(self) -> R {
+        self.reader
+    }
+}
+
+impl<R: AsyncRead + Unpin> FrameReader<R> {
+    /// Reads the next complete [`Frame`], returning `Ok(None)` only on clean EOF at a frame
+    /// boundary.
+    ///
+    /// This method is cancellation-safe: dropping the returned future before completion
+    /// retains all already-read bytes for the next call.
+    pub async fn read_frame(&mut self) -> Result<Option<Frame>, ProtocolError> {
+        loop {
+            let buffered = &self.buf[self.cursor..];
+            if buffered.len() >= 4 {
+                let body_len =
+                    u32::from_be_bytes([buffered[0], buffered[1], buffered[2], buffered[3]])
+                        as usize;
+                if body_len > MAX_FRAME_LEN {
+                    return Err(ProtocolError::FrameTooLarge {
+                        len: body_len,
+                        max: MAX_FRAME_LEN,
+                    });
+                }
+                if buffered.len() >= HEADER_LEN + body_len {
+                    let tag = buffered[4];
+                    let body = &buffered[HEADER_LEN..HEADER_LEN + body_len];
+                    let frame = decode_frame(tag, body)?;
+                    self.cursor += HEADER_LEN + body_len;
+                    if self.cursor == self.buf.len() {
+                        self.buf.clear();
+                        self.cursor = 0;
+                        if self.buf.capacity() > MAX_IDLE_BUF_CAP {
+                            self.buf.shrink_to(DEFAULT_BUF_CAP);
+                        }
+                    }
+                    return Ok(Some(frame));
+                }
+            }
+
+            if self.cursor > 0 {
+                self.buf.drain(..self.cursor);
+                self.cursor = 0;
+            }
+
+            let mut chunk = [0_u8; READ_CHUNK_LEN];
+            let n = self.reader.read(&mut chunk).await?;
+            if n == 0 {
+                let remaining = self.buf.len() - self.cursor;
+                if remaining == 0 {
+                    return Ok(None);
+                }
+                let expected = if remaining >= 4 {
+                    let slice = &self.buf[self.cursor..self.cursor + 4];
+                    let body_len =
+                        u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
+                    HEADER_LEN.saturating_add(body_len)
+                } else {
+                    HEADER_LEN
+                };
+                return Err(ProtocolError::TruncatedFrame {
+                    expected,
+                    actual: remaining,
+                });
+            }
+            self.buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+}
+
 /// Reads a single frame from `reader`, returning `Ok(None)` on clean EOF at a frame boundary.
 pub async fn read_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
@@ -74,22 +172,10 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
         reader.read_exact(&mut body).await?;
     }
 
-    let frame = match tag {
-        TAG_CONTROL => Frame::Control(body),
-        TAG_IPC_OPEN => Frame::IpcOpen(read_channel_id(&body)?),
-        TAG_IPC_CLOSE => Frame::IpcClose(read_channel_id(&body)?),
-        TAG_IPC_DATA => {
-            let channel = read_channel_id(&body)?;
-            let payload = body[4..].to_vec();
-            Frame::IpcData { channel, payload }
-        }
-        other => return Err(ProtocolError::UnknownFrameTag(other)),
-    };
-
-    Ok(Some(frame))
+    Ok(Some(decode_frame(tag, &body)?))
 }
 
-/// Writes a single frame to `writer` and flushes it.
+/// Writes a single frame to `writer` as one coalesced buffer write and flushes it.
 pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &Frame,
@@ -115,16 +201,31 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
         max: MAX_FRAME_LEN,
     })?;
 
-    writer.write_all(&len_u32.to_be_bytes()).await?;
-    writer.write_u8(tag).await?;
+    let mut wire = Vec::with_capacity(HEADER_LEN + body_len);
+    wire.extend_from_slice(&len_u32.to_be_bytes());
+    wire.push(tag);
     if let Some(ch) = channel {
-        writer.write_all(&ch.0.to_be_bytes()).await?;
+        wire.extend_from_slice(&ch.0.to_be_bytes());
     }
-    if !payload.is_empty() {
-        writer.write_all(payload).await?;
-    }
+    wire.extend_from_slice(payload);
+
+    writer.write_all(&wire).await?;
     writer.flush().await?;
     Ok(())
+}
+
+fn decode_frame(tag: u8, body: &[u8]) -> Result<Frame, ProtocolError> {
+    match tag {
+        TAG_CONTROL => Ok(Frame::Control(body.to_vec())),
+        TAG_IPC_OPEN => Ok(Frame::IpcOpen(read_channel_id(body)?)),
+        TAG_IPC_CLOSE => Ok(Frame::IpcClose(read_channel_id(body)?)),
+        TAG_IPC_DATA => {
+            let channel = read_channel_id(body)?;
+            let payload = body[4..].to_vec();
+            Ok(Frame::IpcData { channel, payload })
+        }
+        other => Err(ProtocolError::UnknownFrameTag(other)),
+    }
 }
 
 fn read_channel_id(body: &[u8]) -> Result<ChannelId, ProtocolError> {
@@ -140,9 +241,47 @@ fn read_channel_id(body: &[u8]) -> Result<ChannelId, ProtocolError> {
 
 #[cfg(test)]
 mod tests {
+    use core::pin::Pin;
+    use core::task::{
+        Context,
+        Poll,
+    };
     use std::io::Cursor;
 
+    use tokio::io::{
+        AsyncWriteExt,
+        ReadBuf,
+    };
+
     use super::*;
+
+    struct PartialReader {
+        data: Vec<u8>,
+        pos: usize,
+        chunk_size: usize,
+        yield_once: bool,
+    }
+
+    impl AsyncRead for PartialReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.yield_once {
+                self.yield_once = false;
+                return Poll::Pending;
+            }
+            if self.pos >= self.data.len() {
+                return Poll::Ready(Ok(()));
+            }
+            let end = (self.pos + self.chunk_size).min(self.data.len());
+            let take = (end - self.pos).min(buf.remaining());
+            buf.put_slice(&self.data[self.pos..self.pos + take]);
+            self.pos += take;
+            Poll::Ready(Ok(()))
+        }
+    }
 
     #[tokio::test]
     async fn round_trip_all_frame_variants() {
@@ -161,15 +300,85 @@ mod tests {
             write_frame(&mut buf, frame).await.expect("write frame");
         }
 
-        let mut cursor = Cursor::new(buf);
+        let mut reader = FrameReader::new(Cursor::new(buf));
         for expected in frames {
-            let actual = read_frame(&mut cursor)
+            let actual = reader
+                .read_frame()
                 .await
                 .expect("read frame")
                 .expect("frame present");
             assert_eq!(actual, expected);
         }
-        assert!(read_frame(&mut cursor).await.expect("eof").is_none());
+        assert!(reader.read_frame().await.expect("eof").is_none());
+    }
+
+    #[tokio::test]
+    async fn cancel_safe_mid_frame_read() {
+        let expected = Frame::IpcData {
+            channel: ChannelId(42),
+            payload: b"hello-world-frame-payload".to_vec(),
+        };
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &expected)
+            .await
+            .expect("encode frame");
+
+        let (mut writer, reader) = tokio::io::duplex(128);
+        let mut frame_reader = FrameReader::new(reader);
+        let split = 7; // inside header + channel prefix
+
+        writer.write_all(&wire[..split]).await.expect("write part1");
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        let _ = tx.send(());
+
+        // Sibling branch wins after FrameReader has consumed the first partial bytes.
+        tokio::select! {
+            biased;
+            res = frame_reader.read_frame() => panic!("unexpected early frame: {res:?}"),
+            _ = &mut rx => {},
+        }
+
+        writer.write_all(&wire[split..]).await.expect("write part2");
+        let decoded = frame_reader
+            .read_frame()
+            .await
+            .expect("resume read")
+            .expect("frame decoded");
+        assert_eq!(decoded, expected);
+    }
+
+    #[tokio::test]
+    async fn partial_reader_decodes_cleanly() {
+        let expected = Frame::Control(br#"{"type":"ping"}"#.to_vec());
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &expected)
+            .await
+            .expect("encode frame");
+        let stream = PartialReader {
+            data: wire,
+            pos: 0,
+            chunk_size: 2,
+            yield_once: false,
+        };
+        let mut reader = FrameReader::new(stream);
+        assert_eq!(reader.read_frame().await.expect("read"), Some(expected));
+        assert!(reader.read_frame().await.expect("eof").is_none());
+    }
+
+    #[tokio::test]
+    async fn truncated_header_returns_error() {
+        let mut reader = FrameReader::new(Cursor::new(vec![0_u8, 0_u8, 4_u8]));
+        let err = reader
+            .read_frame()
+            .await
+            .expect_err("truncated header should fail");
+        assert!(matches!(
+            err,
+            ProtocolError::TruncatedFrame {
+                expected: HEADER_LEN,
+                actual: 3
+            }
+        ));
     }
 
     #[tokio::test]
@@ -179,8 +388,9 @@ mod tests {
             .to_vec();
         buf.push(TAG_CONTROL);
 
-        let mut cursor = Cursor::new(buf);
-        let err = read_frame(&mut cursor)
+        let mut reader = FrameReader::new(Cursor::new(buf));
+        let err = reader
+            .read_frame()
             .await
             .expect_err("oversized frame should fail");
         assert!(matches!(err, ProtocolError::FrameTooLarge { .. }));

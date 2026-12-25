@@ -421,6 +421,7 @@ dependencies = [
 name = "deck-discord-protocol"
 version = "0.1.0"
 dependencies = [
+ "hashbrown",
  "hex",
  "hmac",
  "rand",
@@ -428,6 +429,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "subtle",
+ "tempfile",
  "thiserror",
  "tokio",
 ]

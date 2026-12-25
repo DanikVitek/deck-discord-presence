@@ -5,12 +5,15 @@ pub mod auth;
 pub mod discovery;
 pub mod error;
 pub mod framing;
+pub mod fs;
 pub mod messages;
+pub mod text;
 pub mod types;
 
 pub use error::ProtocolError;
 pub use framing::{
     Frame,
+    FrameReader,
     read_frame,
     write_frame,
 };
