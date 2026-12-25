@@ -674,14 +674,20 @@ mod tests {
     #[test]
     fn builds_menu_properties_and_filters() {
         let snap = StatusSnapshot {
-            deck_connected: true,
-            presence: deck_discord_protocol::PcPresenceState::Stub {
-                game_name: "Portal 2".to_owned(),
-                discord_app_id: None,
-                stub_path: "/tmp/portal2".to_owned(),
-            },
-            pairing_pin: Some("123456".to_owned()),
-            pairing_secs_left: 90,
+            deck_session: Some(crate::state::DeckSessionSnapshot {
+                deck_name: "Steam Deck".to_owned(),
+                deck_game_name: Some("Portal 2".to_owned()),
+                presence: deck_discord_protocol::PcPresenceState::Stub {
+                    game_name: "Portal 2".to_owned(),
+                    discord_app_id: None,
+                    stub_path: "/tmp/portal2".to_owned(),
+                },
+                ipc_active_channels: 0,
+            }),
+            pairing: Some(crate::state::PairingStatus {
+                pin: "123456".to_owned(),
+                secs_left: 90,
+            }),
             autostart_enabled: true,
             ..StatusSnapshot::default()
         };

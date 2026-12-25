@@ -20,7 +20,6 @@ use deck_discord_deck::state::{
 };
 use deck_discord_pc::config::StubMode;
 use deck_discord_pc::detectable::DetectableDb;
-use deck_discord_pc::rpc_presence::RpcPresenceManager;
 use deck_discord_pc::server::{
     ServerContext,
     run_tcp_listener,
@@ -114,16 +113,14 @@ async fn end_to_end_pairing_stub_and_ipc_relay() {
         false,
     );
     let pin = pc_state.open_pairing_window(Duration::from_secs(60));
-    let stub_manager = Arc::new(tokio::sync::Mutex::new(StubManager::new(
+    let stub_manager = StubManager::new(
         tmp.path().join("stubs"),
         StubMode::Isolated,
         Some(fake_stub),
-    )));
+    );
     let pc_ctx = Arc::new(ServerContext {
         state: Arc::clone(&pc_state),
         db: Arc::new(RwLock::new(db)),
-        stub_manager: Arc::clone(&stub_manager),
-        rpc_presence: Arc::new(tokio::sync::Mutex::new(RpcPresenceManager::new())),
         custom_mappings: HashMap::new(),
         discord_ipc_override: Some(mock_discord_sock),
         heartbeat_timeout: Duration::from_secs(10),
@@ -132,6 +129,7 @@ async fn end_to_end_pairing_stub_and_ipc_relay() {
     let pc_task = tokio::spawn(run_tcp_listener(
         pc_listener,
         pc_ctx,
+        stub_manager,
         shutdown.child_token(),
     ));
 
@@ -378,15 +376,10 @@ async fn end_to_end_rpc_fallback_for_empty_executables() {
         false,
     );
     let pin = pc_state.open_pairing_window(Duration::from_secs(60));
+    let stub_manager = StubManager::new(tmp.path().join("stubs"), StubMode::Isolated, None);
     let pc_ctx = Arc::new(ServerContext {
         state: Arc::clone(&pc_state),
         db: Arc::new(RwLock::new(db)),
-        stub_manager: Arc::new(tokio::sync::Mutex::new(StubManager::new(
-            tmp.path().join("stubs"),
-            StubMode::Isolated,
-            None,
-        ))),
-        rpc_presence: Arc::new(tokio::sync::Mutex::new(RpcPresenceManager::new())),
         custom_mappings: HashMap::new(),
         discord_ipc_override: Some(mock_discord_sock),
         heartbeat_timeout: Duration::from_secs(10),
@@ -396,6 +389,7 @@ async fn end_to_end_rpc_fallback_for_empty_executables() {
     let pc_task = tokio::spawn(run_tcp_listener(
         pc_listener,
         pc_ctx,
+        stub_manager,
         shutdown.child_token(),
     ));
 
@@ -560,15 +554,10 @@ async fn spawn_transition_pc(
         false,
     );
     let pin = pc_state.open_pairing_window(Duration::from_secs(60));
+    let stub_manager = StubManager::new(tmp.join("stubs"), StubMode::Isolated, Some(fake_stub));
     let pc_ctx = Arc::new(ServerContext {
         state: Arc::clone(&pc_state),
         db: Arc::new(RwLock::new(db)),
-        stub_manager: Arc::new(tokio::sync::Mutex::new(StubManager::new(
-            tmp.join("stubs"),
-            StubMode::Isolated,
-            Some(fake_stub),
-        ))),
-        rpc_presence: Arc::new(tokio::sync::Mutex::new(RpcPresenceManager::new())),
         custom_mappings: HashMap::new(),
         discord_ipc_override: None,
         heartbeat_timeout: Duration::from_secs(10),
@@ -577,6 +566,7 @@ async fn spawn_transition_pc(
     let pc_task = tokio::spawn(run_tcp_listener(
         pc_listener,
         pc_ctx,
+        stub_manager,
         shutdown.child_token(),
     ));
     Ok((pc_port, pin, pc_state, pc_task))
@@ -628,7 +618,7 @@ async fn lan_connection_loop_transitions_across_desired_states() {
     wait_for_deck_state(&mut deck_rx, ConnectionState::Connected)
         .await
         .expect("deck connected");
-    wait_for_watch(&mut pc_rx, |s| s.deck_connected, "pc connected")
+    wait_for_watch(&mut pc_rx, |s| s.deck_session.is_some(), "pc connected")
         .await
         .expect("pc connected");
 
@@ -658,13 +648,9 @@ async fn lan_connection_loop_transitions_across_desired_states() {
     wait_for_deck_state(&mut deck_rx, ConnectionState::Disabled)
         .await
         .expect("deck disabled");
-    wait_for_watch(
-        &mut pc_rx,
-        |s| !s.deck_connected && !s.presence.is_stub(),
-        "pc stop",
-    )
-    .await
-    .expect("pc stopped");
+    wait_for_watch(&mut pc_rx, |s| s.deck_session.is_none(), "pc stop")
+        .await
+        .expect("pc stopped");
     let snap = deck_state.snapshot();
     assert!(snap.pc_status.is_none());
 
@@ -678,7 +664,7 @@ async fn lan_connection_loop_transitions_across_desired_states() {
     wait_for_deck_state(&mut deck_rx, ConnectionState::NotPaired)
         .await
         .expect("deck unpaired");
-    wait_for_watch(&mut pc_rx, |s| !s.deck_connected, "pc disconnect")
+    wait_for_watch(&mut pc_rx, |s| s.deck_session.is_none(), "pc disconnect")
         .await
         .expect("pc disconnected");
 

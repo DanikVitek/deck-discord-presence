@@ -13,6 +13,7 @@ pub mod detectable;
 pub mod discord_ipc;
 pub mod discovery;
 pub mod rpc_presence;
+pub mod runtime;
 pub mod server;
 pub mod state;
 pub mod stub_manager;

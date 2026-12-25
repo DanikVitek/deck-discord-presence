@@ -9,13 +9,12 @@ use deck_discord_protocol::{
     ServerMessage,
     auth,
 };
-use parking_lot::RwLock;
+use parking_lot::Mutex;
 use serde::{
     Deserialize,
     Serialize,
 };
 use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
 
 /// Maximum consecutive failed PIN attempts before closing a pairing window.
 pub const MAX_PAIRING_ATTEMPTS: u32 = 5;
@@ -30,18 +29,32 @@ pub struct DaemonIdentity {
     pub pairing_open: bool,
 }
 
+/// Active temporary pairing window information surfaced in status snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingStatus {
+    pub pin: String,
+    pub secs_left: u64,
+}
+
+/// Connected Steam Deck session state surfaced in [`StatusSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeckSessionSnapshot {
+    pub deck_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deck_game_name: Option<String>,
+    pub presence: PcPresenceState,
+    pub ipc_active_channels: u32,
+}
+
 /// Snapshot of daemon state shared with the system tray, control socket, and Deck.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusSnapshot {
     pub pc_hostname: String,
-    pub deck_connected: bool,
-    pub deck_name: Option<String>,
-    pub deck_game_name: Option<String>,
-    pub presence: PcPresenceState,
-    pub ipc_active_channels: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deck_session: Option<DeckSessionSnapshot>,
     pub detectable_db_count: usize,
-    pub pairing_pin: Option<String>,
-    pub pairing_secs_left: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing: Option<PairingStatus>,
     pub autostart_enabled: bool,
 }
 
@@ -49,9 +62,13 @@ impl StatusSnapshot {
     /// Converts this PC snapshot into the wire [`PcStatusSnapshot`] payload.
     #[must_use]
     pub fn to_pc_status(&self) -> PcStatusSnapshot {
+        let (presence, ipc_active_channels) = match self.deck_session {
+            Some(ref session) => (session.presence.clone(), session.ipc_active_channels),
+            None => (PcPresenceState::Idle, 0),
+        };
         PcStatusSnapshot {
-            presence: self.presence.clone(),
-            ipc_active_channels: self.ipc_active_channels,
+            presence,
+            ipc_active_channels,
             detectable_db_count: self.detectable_db_count,
         }
     }
@@ -71,27 +88,20 @@ struct PairingWindow {
 }
 
 #[derive(Debug)]
-struct ActiveSession {
-    id: u64,
-    shutdown: CancellationToken,
-}
-
-#[derive(Debug)]
 struct InnerState {
     snapshot: StatusSnapshot,
     pairing: Option<PairingWindow>,
-    active_session: Option<ActiveSession>,
-    next_session_id: u64,
-    auth_token: String,
-    pc_id: String,
-    pc_os: OsKind,
-    tcp_port: u16,
 }
 
 /// Thread-safe shared state coordinating the TCP server, discovery, control socket, and tray.
 #[derive(Debug)]
 pub struct DaemonState {
-    inner: RwLock<InnerState>,
+    pc_id: String,
+    pc_hostname: String,
+    pc_os: OsKind,
+    tcp_port: u16,
+    auth_token: String,
+    inner: Mutex<InnerState>,
     tx: watch::Sender<StatusSnapshot>,
 }
 
@@ -107,22 +117,21 @@ impl DaemonState {
         autostart_enabled: bool,
     ) -> Arc<Self> {
         let snapshot = StatusSnapshot {
-            pc_hostname,
+            pc_hostname: pc_hostname.clone(),
             detectable_db_count,
             autostart_enabled,
             ..StatusSnapshot::default()
         };
         let (tx, _rx) = watch::channel(snapshot.clone());
         Arc::new(Self {
-            inner: RwLock::new(InnerState {
+            pc_id,
+            pc_hostname,
+            pc_os: OsKind::current(),
+            tcp_port,
+            auth_token,
+            inner: Mutex::new(InnerState {
                 snapshot,
                 pairing: None,
-                active_session: None,
-                next_session_id: 1,
-                auth_token,
-                pc_id,
-                pc_os: OsKind::current(),
-                tcp_port,
             }),
             tx,
         })
@@ -134,96 +143,95 @@ impl DaemonState {
         self.tx.subscribe()
     }
 
-    /// Returns a cloned snapshot with refreshed pairing timer info.
+    /// Returns a cloned snapshot without acquiring the state mutex.
     #[must_use]
     pub fn snapshot(&self) -> StatusSnapshot {
-        let mut inner = self.inner.write();
-        Self::sync_pairing_fields(&mut inner);
-        inner.snapshot.clone()
+        self.tx.borrow().clone()
     }
 
-    /// Returns identity and pairing-window status for discovery and handshake.
+    /// Returns identity and live pairing-window status for discovery and handshake.
     #[must_use]
     pub fn identity_and_pairing(&self) -> DaemonIdentity {
-        let mut inner = self.inner.write();
-        Self::sync_pairing_fields(&mut inner);
+        let (pairing_open, changed_snapshot) = {
+            let mut inner = self.inner.lock();
+            let before = inner.snapshot.pairing.clone();
+            Self::sync_pairing_fields(&mut inner);
+            let changed = (inner.snapshot.pairing != before).then(|| inner.snapshot.clone());
+            (inner.pairing.is_some(), changed)
+        };
+        if let Some(snapshot) = changed_snapshot {
+            self.publish(snapshot);
+        }
         DaemonIdentity {
-            pc_id: inner.pc_id.clone(),
-            hostname: inner.snapshot.pc_hostname.clone(),
-            os: inner.pc_os,
-            tcp_port: inner.tcp_port,
-            pairing_open: inner.pairing.is_some(),
+            pc_id: self.pc_id.clone(),
+            hostname: self.pc_hostname.clone(),
+            os: self.pc_os,
+            tcp_port: self.tcp_port,
+            pairing_open,
         }
     }
 
-    /// Registers a newly authenticated Deck session, cancelling any superseded session.
-    pub fn begin_session(&self, deck_name: String, session_shutdown: CancellationToken) -> u64 {
-        let (session_id, previous, snapshot) = {
-            let mut inner = self.inner.write();
-            let id = inner.next_session_id;
-            inner.next_session_id = inner.next_session_id.wrapping_add(1).max(1);
-            let prev = inner.active_session.replace(ActiveSession {
-                id,
-                shutdown: session_shutdown,
-            });
-            inner.snapshot.deck_connected = true;
-            inner.snapshot.deck_name = Some(deck_name);
-            Self::sync_pairing_fields(&mut inner);
-            (id, prev, inner.snapshot.clone())
-        };
-        if let Some(old) = previous {
-            old.shutdown.cancel();
-        }
-        let _ = self.tx.send(snapshot);
-        session_id
-    }
-
-    /// Clears session state if `session_id` is still the active session.
+    /// Marks the single active Steam Deck session as connected.
     ///
-    /// Returns `true` when the caller owned the active session and should tear down the stub.
-    pub fn end_session(&self, session_id: u64) -> bool {
-        let snapshot = {
-            let mut inner = self.inner.write();
-            if inner.active_session.as_ref().map(|s| s.id) != Some(session_id) {
-                return false;
+    /// Preserves any warm `deck_game_name` and `presence` carried over across a reconnect while
+    /// resetting `ipc_active_channels` to `0`.
+    pub fn set_deck_connected(&self, deck_name: String) {
+        self.update_snapshot(|s| match s.deck_session {
+            Some(ref mut session) => {
+                session.deck_name = deck_name;
+                session.ipc_active_channels = 0;
             }
-            inner.active_session = None;
-            inner.snapshot.deck_connected = false;
-            inner.snapshot.deck_name = None;
-            inner.snapshot.deck_game_name = None;
-            inner.snapshot.presence = PcPresenceState::Idle;
-            inner.snapshot.ipc_active_channels = 0;
-            Self::sync_pairing_fields(&mut inner);
-            inner.snapshot.clone()
-        };
-        let _ = self.tx.send(snapshot);
-        true
+            None => {
+                s.deck_session = Some(DeckSessionSnapshot {
+                    deck_name,
+                    deck_game_name: None,
+                    presence: PcPresenceState::Idle,
+                    ipc_active_channels: 0,
+                });
+            }
+        });
     }
 
-    /// Refreshes pairing countdown fields and notifies subscribers when active or just expired.
+    /// Clears the active Steam Deck session snapshot.
+    pub fn clear_deck_session(&self) {
+        self.update_snapshot(|s| {
+            s.deck_session = None;
+        });
+    }
+
+    /// Mutates the active [`DeckSessionSnapshot`] if connected, publishing only on change.
+    pub fn update_deck_session(&self, f: impl FnOnce(&mut DeckSessionSnapshot)) {
+        self.update_snapshot(|s| {
+            if let Some(ref mut session) = s.deck_session {
+                f(session);
+            }
+        });
+    }
+
+    /// Refreshes pairing countdown fields and notifies subscribers only when changed.
     pub fn refresh_pairing_countdown(&self) {
         let maybe_snapshot = {
-            let mut inner = self.inner.write();
-            let had_pairing = inner.pairing.is_some() || inner.snapshot.pairing_pin.is_some();
+            let mut inner = self.inner.lock();
+            let had_pairing = inner.pairing.is_some() || inner.snapshot.pairing.is_some();
             Self::sync_pairing_fields(&mut inner);
             had_pairing.then(|| inner.snapshot.clone())
         };
         if let Some(snapshot) = maybe_snapshot {
-            let _ = self.tx.send(snapshot);
+            self.publish(snapshot);
         }
     }
 
-    /// Returns the currently configured shared auth token.
+    /// Returns the currently configured shared auth token without locking.
     #[must_use]
-    pub fn auth_token(&self) -> String {
-        self.inner.read().auth_token.clone()
+    pub fn auth_token(&self) -> &str {
+        &self.auth_token
     }
 
     /// Opens a time-bounded 6-digit pairing window and returns the generated PIN.
     pub fn open_pairing_window(&self, duration: Duration) -> String {
         let pin = auth::generate_pairing_pin();
         let snapshot = {
-            let mut inner = self.inner.write();
+            let mut inner = self.inner.lock();
             inner.pairing = Some(PairingWindow {
                 pin: pin.clone(),
                 expires_at: Instant::now() + duration,
@@ -232,23 +240,28 @@ impl DaemonState {
             Self::sync_pairing_fields(&mut inner);
             inner.snapshot.clone()
         };
-        let _ = self.tx.send(snapshot);
+        self.publish(snapshot);
         pin
     }
 
     /// Verifies a pairing PIN against the active window, enforcing rate limits.
     pub fn verify_pairing_pin(&self, candidate: &str) -> Result<String, &'static str> {
         let (result, snapshot) = {
-            let mut inner = self.inner.write();
+            let mut inner = self.inner.lock();
+            let had_pairing = inner.snapshot.pairing.is_some();
             Self::sync_pairing_fields(&mut inner);
             let Some(ref mut window) = inner.pairing else {
+                let expired = had_pairing.then(|| inner.snapshot.clone());
+                drop(inner);
+                if let Some(snap) = expired {
+                    self.publish(snap);
+                }
                 return Err("pairing window is not open on the PC");
             };
             if auth::verify_pin(&window.pin, candidate) {
-                let token = inner.auth_token.clone();
                 inner.pairing = None;
                 Self::sync_pairing_fields(&mut inner);
-                (Ok(token), inner.snapshot.clone())
+                (Ok(self.auth_token.clone()), inner.snapshot.clone())
             } else {
                 window.failed_attempts += 1;
                 if window.failed_attempts >= MAX_PAIRING_ATTEMPTS {
@@ -263,32 +276,44 @@ impl DaemonState {
                 }
             }
         };
-        let _ = self.tx.send(snapshot);
+        self.publish(snapshot);
         result
     }
 
-    /// Applies a mutation to the status snapshot and notifies all watchers.
+    /// Applies a mutation to the status snapshot and notifies watchers only if it changed.
     pub fn update_snapshot(&self, f: impl FnOnce(&mut StatusSnapshot)) {
         let snapshot = {
-            let mut inner = self.inner.write();
+            let mut inner = self.inner.lock();
             f(&mut inner.snapshot);
             Self::sync_pairing_fields(&mut inner);
             inner.snapshot.clone()
         };
-        let _ = self.tx.send(snapshot);
+        self.publish(snapshot);
+    }
+
+    fn publish(&self, snapshot: StatusSnapshot) {
+        self.tx.send_if_modified(|current| {
+            if *current == snapshot {
+                false
+            } else {
+                *current = snapshot;
+                true
+            }
+        });
     }
 
     fn sync_pairing_fields(inner: &mut InnerState) {
         if let Some(ref window) = inner.pairing {
             if let Some(remaining) = window.expires_at.checked_duration_since(Instant::now()) {
-                inner.snapshot.pairing_pin = Some(window.pin.clone());
-                inner.snapshot.pairing_secs_left = remaining.as_secs();
+                inner.snapshot.pairing = Some(PairingStatus {
+                    pin: window.pin.clone(),
+                    secs_left: remaining.as_secs(),
+                });
                 return;
             }
             inner.pairing = None;
         }
-        inner.snapshot.pairing_pin = None;
-        inner.snapshot.pairing_secs_left = 0;
+        inner.snapshot.pairing = None;
     }
 }
 
@@ -319,7 +344,7 @@ mod tests {
 
         let pin2 = state.open_pairing_window(Duration::from_secs(60));
         assert_eq!(state.verify_pairing_pin(&pin2), Ok("tok".to_owned()));
-        assert!(state.snapshot().pairing_pin.is_none());
+        assert!(state.snapshot().pairing.is_none());
     }
 
     #[test]
@@ -334,18 +359,17 @@ mod tests {
         );
         let mut rx = state.subscribe();
         let _ = state.open_pairing_window(Duration::from_millis(40));
-        assert!(rx.borrow_and_update().pairing_pin.is_some());
+        assert!(rx.borrow_and_update().pairing.is_some());
 
         std::thread::sleep(Duration::from_millis(60));
         state.refresh_pairing_countdown();
         assert!(rx.has_changed().expect("watch open"));
         let expired = rx.borrow_and_update().clone();
-        assert!(expired.pairing_pin.is_none());
-        assert_eq!(expired.pairing_secs_left, 0);
+        assert!(expired.pairing.is_none());
     }
 
     #[test]
-    fn begin_session_supersedes_old_without_clobbering_new() {
+    fn update_snapshot_suppresses_unchanged_notifications() {
         let state = DaemonState::new(
             "pc-1".to_owned(),
             "host".to_owned(),
@@ -354,22 +378,27 @@ mod tests {
             10,
             false,
         );
-        let tok1 = CancellationToken::new();
-        let tok2 = CancellationToken::new();
-        let id1 = state.begin_session("Deck A".to_owned(), tok1.clone());
-        let id2 = state.begin_session("Deck B".to_owned(), tok2.clone());
+        let mut rx = state.subscribe();
+        state.set_deck_connected("Deck A".to_owned());
+        assert!(rx.has_changed().expect("watch open"));
+        let _ = rx.borrow_and_update();
 
-        assert!(tok1.is_cancelled());
-        assert!(!tok2.is_cancelled());
-        assert!(!state.end_session(id1));
+        state.update_deck_session(|session| {
+            session.ipc_active_channels = 0;
+        });
+        assert!(!rx.has_changed().expect("watch open"));
 
-        let snap = state.snapshot();
-        assert!(snap.deck_connected);
-        assert_eq!(snap.deck_name.as_deref(), Some("Deck B"));
+        state.set_deck_connected("Deck B".to_owned());
+        assert!(rx.has_changed().expect("watch open"));
+        assert_eq!(
+            rx.borrow_and_update()
+                .deck_session
+                .as_ref()
+                .map(|s| s.deck_name.as_str()),
+            Some("Deck B")
+        );
 
-        assert!(state.end_session(id2));
-        let snap_after = state.snapshot();
-        assert!(!snap_after.deck_connected);
-        assert!(snap_after.deck_name.is_none());
+        state.clear_deck_session();
+        assert!(state.snapshot().deck_session.is_none());
     }
 }

@@ -38,12 +38,14 @@ pub enum TrayAction {
 /// Picks the tray icon color reflecting the current [`StatusSnapshot`].
 #[must_use]
 pub const fn icon_kind_for(snapshot: &StatusSnapshot) -> TrayIconKind {
-    if snapshot.pairing_pin.is_some() {
+    if snapshot.pairing.is_some() {
         TrayIconKind::PairingOpen
-    } else if snapshot.presence.is_active() || snapshot.deck_game_name.is_some() {
-        TrayIconKind::GameActive
-    } else if snapshot.deck_connected {
-        TrayIconKind::Connected
+    } else if let Some(ref session) = snapshot.deck_session {
+        if session.presence.is_active() || session.deck_game_name.is_some() {
+            TrayIconKind::GameActive
+        } else {
+            TrayIconKind::Connected
+        }
     } else {
         TrayIconKind::Idle
     }
@@ -52,38 +54,45 @@ pub const fn icon_kind_for(snapshot: &StatusSnapshot) -> TrayIconKind {
 /// Formats the primary status label displayed at the top of the tray menu.
 #[must_use]
 pub fn format_status_line(snapshot: &StatusSnapshot) -> String {
-    if let Some(game) = snapshot.presence.matched_game_name() {
+    let Some(ref session) = snapshot.deck_session else {
+        return "Deck: Waiting for connection".to_owned();
+    };
+    if let Some(game) = session.presence.matched_game_name() {
         format!("Deck: Connected — {game}")
-    } else if let Some(ref game) = snapshot.deck_game_name {
+    } else if let Some(ref game) = session.deck_game_name {
         format!("Deck: Playing {game} (unmatched)")
-    } else if snapshot.deck_connected {
-        "Deck: Connected (Idle)".to_owned()
     } else {
-        "Deck: Waiting for connection".to_owned()
+        "Deck: Connected (Idle)".to_owned()
     }
 }
 
 /// Formats the secondary detail line describing active game relay and SDK IPC channels.
 #[must_use]
 pub fn format_detail_line(snapshot: &StatusSnapshot) -> String {
-    let activity = match snapshot.presence {
-        PcPresenceState::Stub { .. } => "stub",
-        PcPresenceState::RpcFallback { .. } => "RPC",
-        PcPresenceState::PausedForSdkIpc { .. } => "SDK IPC",
-        PcPresenceState::LaunchFailed { .. } => "failed",
-        PcPresenceState::Unmatched => "unmatched",
-        PcPresenceState::Idle => "idle",
+    let (activity, ipc_channels) = match snapshot.deck_session {
+        Some(ref session) => {
+            let label = match session.presence {
+                PcPresenceState::Stub { .. } => "stub",
+                PcPresenceState::RpcFallback { .. } => "RPC",
+                PcPresenceState::PausedForSdkIpc { .. } => "SDK IPC",
+                PcPresenceState::LaunchFailed { .. } => "failed",
+                PcPresenceState::Unmatched => "unmatched",
+                PcPresenceState::Idle => "idle",
+            };
+            (label, session.ipc_active_channels)
+        }
+        None => ("idle", 0),
     };
     format!(
-        "Activity: {activity} | SDK IPC: {} | DB: {}",
-        snapshot.ipc_active_channels, snapshot.detectable_db_count
+        "Activity: {activity} | SDK IPC: {ipc_channels} | DB: {}",
+        snapshot.detectable_db_count
     )
 }
 
-/// Formats a 6-digit PIN as `XXX-XXX` for easy reading in notifications and menus.
+/// Formats a 6-digit ASCII PIN as `XXX-XXX` for easy reading in notifications and menus.
 #[must_use]
 pub fn format_pin(pin: &str) -> String {
-    if pin.len() == 6 {
+    if pin.is_ascii() && pin.len() == 6 {
         format!("{}-{}", &pin[..3], &pin[3..])
     } else {
         pin.to_owned()
@@ -93,11 +102,11 @@ pub fn format_pin(pin: &str) -> String {
 /// Formats the pairing menu item label showing either the active countdown PIN or open prompt.
 #[must_use]
 pub fn format_pairing_label(snapshot: &StatusSnapshot) -> String {
-    if let Some(ref pin) = snapshot.pairing_pin {
+    if let Some(ref pairing) = snapshot.pairing {
         format!(
             "Pairing PIN: {} ({}s left)",
-            format_pin(pin),
-            snapshot.pairing_secs_left
+            format_pin(&pairing.pin),
+            pairing.secs_left
         )
     } else {
         "Open Pairing Window (5 min)".to_owned()
@@ -147,13 +156,6 @@ pub async fn send_pin_notification(pin: &str, minutes: u64) {
 /// Spawns the platform system tray icon if supported and a desktop session is available.
 ///
 /// Failures (e.g., running headless over SSH) are logged as warnings and never abort the daemon.
-#[cfg_attr(
-    not(target_os = "linux"),
-    expect(
-        clippy::unused_async,
-        reason = "Linux tray backend requires async D-Bus initialization"
-    )
-)]
 pub async fn spawn_tray(
     state: Arc<DaemonState>,
     actions_tx: mpsc::Sender<TrayAction>,

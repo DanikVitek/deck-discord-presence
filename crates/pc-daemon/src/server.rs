@@ -12,13 +12,14 @@ use deck_discord_protocol::{
     ChannelId,
     ClientMessage,
     Frame,
+    FrameReader,
     GameInfo,
     OsKind,
     PROTOCOL_VERSION,
     PcPresenceState,
+    PcStatusSnapshot,
     ServerMessage,
     auth,
-    read_frame,
     write_frame,
 };
 use hashbrown::HashMap;
@@ -27,11 +28,15 @@ use tokio::io::{
     AsyncReadExt,
     AsyncWriteExt,
 };
-use tokio::net::{
-    TcpListener,
-    TcpStream,
+use tokio::net::TcpListener;
+use tokio::net::tcp::{
+    OwnedReadHalf,
+    OwnedWriteHalf,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{
+    Semaphore,
+    mpsc,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{
     debug,
@@ -45,76 +50,175 @@ use crate::detectable::{
     PresenceStrategy,
 };
 use crate::discord_ipc::LocalDiscordIpc;
-use crate::rpc_presence::RpcPresenceManager;
+use crate::rpc_presence::{
+    EnsureOutcome,
+    RpcEvent,
+    RpcPresenceManager,
+};
 use crate::state::DaemonState;
 use crate::stub_manager::StubManager;
 
 const IPC_BUFFER_SIZE: usize = 16 * 1024;
 const MAX_IPC_CHANNELS: usize = 64;
+const MAX_PENDING_HANDSHAKES: usize = 8;
 
-/// Shared runtime resources injected into the TCP relay server.
+/// Shared immutable/thread-safe runtime resources injected into the TCP relay server.
 #[derive(Debug)]
 pub struct ServerContext {
     pub state: Arc<DaemonState>,
     pub db: Arc<RwLock<DetectableDb>>,
-    pub stub_manager: Arc<tokio::sync::Mutex<StubManager>>,
-    pub rpc_presence: Arc<tokio::sync::Mutex<RpcPresenceManager>>,
     pub custom_mappings: HashMap<String, CustomGameMapping>,
     pub discord_ipc_override: Option<PathBuf>,
     pub heartbeat_timeout: Duration,
     pub cache_dir: PathBuf,
 }
 
-/// Runs the authenticated TCP relay server handling game-state and Discord IPC traffic.
+struct AuthenticatedSession {
+    frame_reader: FrameReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+    peer: SocketAddr,
+    device_name: String,
+}
+
+struct ActiveConnection {
+    frame_reader: FrameReader<OwnedReadHalf>,
+    out_tx: mpsc::Sender<Frame>,
+    ipc_channels: HashMap<ChannelId, mpsc::Sender<Vec<u8>>>,
+    ipc_closed_tx: mpsc::Sender<ChannelId>,
+    ipc_closed_rx: mpsc::Receiver<ChannelId>,
+    cancel: CancellationToken,
+    writer_task: tokio::task::JoinHandle<()>,
+}
+
+impl ActiveConnection {
+    fn from_authenticated(session: AuthenticatedSession, parent: &CancellationToken) -> Self {
+        let cancel = parent.child_token();
+        let (out_tx, mut out_rx) = mpsc::channel::<Frame>(256);
+        let mut writer = session.writer;
+        let writer_cancel = cancel.clone();
+        let writer_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = writer_cancel.cancelled() => break,
+                    item = out_rx.recv() => {
+                        let Some(frame) = item else { break };
+                        if write_frame(&mut writer, &frame).await.is_err() {
+                            break;
+                        }
+                    },
+                }
+            }
+        });
+        let (ipc_closed_tx, ipc_closed_rx) = mpsc::channel(MAX_IPC_CHANNELS);
+        Self {
+            frame_reader: session.frame_reader,
+            out_tx,
+            ipc_channels: HashMap::new(),
+            ipc_closed_tx,
+            ipc_closed_rx,
+            cancel,
+            writer_task,
+        }
+    }
+
+    fn shutdown(mut self) {
+        self.cancel.cancel();
+        self.ipc_channels.clear();
+        drop(self.out_tx);
+        self.writer_task.abort();
+    }
+}
+
+/// Runs the authenticated TCP relay server handling the single active Steam Deck session.
 pub async fn run_tcp_server(
     bind_addr: SocketAddr,
     ctx: Arc<ServerContext>,
+    stub_manager: StubManager,
     shutdown: CancellationToken,
 ) -> Result<()> {
     let listener = TcpListener::bind(bind_addr)
         .await
         .with_context(|| format!("failed to bind PC TCP relay server on {bind_addr}"))?;
-    run_tcp_listener(listener, ctx, shutdown).await
+    run_tcp_listener(listener, ctx, stub_manager, shutdown).await
 }
 
 /// Serves connections from a pre-bound [`TcpListener`] (useful for integration tests).
 pub async fn run_tcp_listener(
     listener: TcpListener,
     ctx: Arc<ServerContext>,
+    stub_manager: StubManager,
     shutdown: CancellationToken,
 ) -> Result<()> {
     info!(addr = %listener.local_addr()?, "PC TCP relay server listening");
 
-    loop {
-        tokio::select! {
-            () = shutdown.cancelled() => {
-                ctx.stub_manager.lock().await.stop_stub().await;
-                ctx.rpc_presence.lock().await.stop().await;
-                return Ok(());
-            },
-            accepted = listener.accept() => {
-                let (stream, peer) = match accepted {
-                    Ok(item) => item,
-                    Err(err) => {
-                        warn!(error = %err, "TCP accept error");
+    let (auth_tx, auth_rx) = mpsc::channel::<AuthenticatedSession>(4);
+    let handshake_slots = Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES));
+    let accept_ctx = Arc::clone(&ctx);
+    let accept_shutdown = shutdown.child_token();
+
+    let accept_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = accept_shutdown.cancelled() => break,
+                accepted = listener.accept() => {
+                    let (stream, peer) = match accepted {
+                        Ok(item) => item,
+                        Err(err) => {
+                            warn!(error = %err, "TCP accept error");
+                            continue;
+                        },
+                    };
+                    let Ok(permit) = Arc::clone(&handshake_slots).try_acquire_owned() else {
+                        debug!(%peer, "dropping TCP connection; too many pending handshakes");
                         continue;
-                    },
-                };
-                let _ = stream.set_nodelay(true);
-                let session_ctx = Arc::clone(&ctx);
-                let session_shutdown = shutdown.child_token();
-                tokio::spawn(async move {
-                    if let Err(err) = handle_connection(stream, peer, session_ctx, session_shutdown).await {
-                        debug!(%peer, error = %err, "Deck session ended");
-                    }
-                });
-            },
+                    };
+                    let _ = stream.set_nodelay(true);
+                    let hs_ctx = Arc::clone(&accept_ctx);
+                    let hs_auth_tx = auth_tx.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let (reader, mut writer) = stream.into_split();
+                        let mut frame_reader = FrameReader::new(reader);
+                        match authenticate_connection(&mut frame_reader, &mut writer, peer, &hs_ctx).await {
+                            Ok(Some(device_name)) => {
+                                let session = AuthenticatedSession {
+                                    frame_reader,
+                                    writer,
+                                    peer,
+                                    device_name,
+                                };
+                                if hs_auth_tx.send(session).await.is_err() {
+                                    debug!(%peer, "session loop stopped before handshake completed");
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                debug!(%peer, error = %err, "handshake failed");
+                            }
+                        }
+                    });
+                },
+            }
         }
-    }
+    });
+
+    let (rpc_presence, rpc_events_rx) = RpcPresenceManager::new();
+    run_session_loop(
+        ctx,
+        auth_rx,
+        stub_manager,
+        rpc_presence,
+        rpc_events_rx,
+        shutdown,
+    )
+    .await;
+
+    let _ = accept_task.await;
+    Ok(())
 }
 
 async fn authenticate_connection<R, W>(
-    reader: &mut R,
+    frame_reader: &mut FrameReader<R>,
     writer: &mut W,
     peer: SocketAddr,
     ctx: &ServerContext,
@@ -137,7 +241,7 @@ where
     write_frame(writer, &Frame::server_message(&hello)?).await?;
 
     // Expect PairRequest or AuthResponse within 15 seconds.
-    let first_frame = tokio::time::timeout(Duration::from_secs(15), read_frame(reader))
+    let first_frame = tokio::time::timeout(Duration::from_secs(15), frame_reader.read_frame())
         .await
         .context("handshake timed out")??;
     let Some(Frame::Control(raw)) = first_frame else {
@@ -170,7 +274,7 @@ where
         } => {
             let token = ctx.state.auth_token();
             let valid =
-                auth::verify_auth_hmac(&token, &nonce_hex, &response_hmac_hex).unwrap_or(false);
+                auth::verify_auth_hmac(token, &nonce_hex, &response_hmac_hex).unwrap_or(false);
             if !valid {
                 warn!(%peer, device = %device_name, "rejected unauthenticated Deck connection");
                 let reply = ServerMessage::AuthRejected {
@@ -187,272 +291,451 @@ where
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "multiplexed session select loop handling control and IPC frames"
-)]
-async fn handle_connection(
-    stream: TcpStream,
-    peer: SocketAddr,
+struct SessionState {
     ctx: Arc<ServerContext>,
-    shutdown: CancellationToken,
-) -> Result<()> {
-    let (mut reader, mut writer) = stream.into_split();
-    let Some(device_name) = authenticate_connection(&mut reader, &mut writer, peer, &ctx).await?
-    else {
-        return Ok(());
-    };
+    stub_manager: StubManager,
+    rpc_presence: RpcPresenceManager,
+    active_conn: Option<ActiveConnection>,
+    active_game: Option<GameInfo>,
+    last_heartbeat: Option<Instant>,
+    last_pushed_status: Option<PcStatusSnapshot>,
+}
 
-    info!(%peer, device = %device_name, "Steam Deck authenticated");
-    let session_id = ctx.state.begin_session(device_name, shutdown.clone());
+impl SessionState {
+    fn new(
+        ctx: Arc<ServerContext>,
+        stub_manager: StubManager,
+        rpc_presence: RpcPresenceManager,
+    ) -> Self {
+        Self {
+            ctx,
+            stub_manager,
+            rpc_presence,
+            active_conn: None,
+            active_game: None,
+            last_heartbeat: None,
+            last_pushed_status: None,
+        }
+    }
 
-    let (out_tx, mut out_rx) = mpsc::channel::<Frame>(256);
-    let writer_task = tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
-            if write_frame(&mut writer, &frame).await.is_err() {
-                break;
+    fn replace_connection(&mut self, session: AuthenticatedSession, shutdown: &CancellationToken) {
+        if let Some(prev) = self.active_conn.take() {
+            info!("superseding previous Steam Deck session");
+            prev.shutdown();
+        }
+        info!(peer = %session.peer, device = %session.device_name, "Steam Deck authenticated");
+        let device_name = session.device_name.clone();
+        self.active_conn = Some(ActiveConnection::from_authenticated(session, shutdown));
+        self.last_heartbeat = self.active_game.is_some().then(Instant::now);
+        self.last_pushed_status = None;
+        self.ctx.state.set_deck_connected(device_name);
+        self.push_status_if_changed(true);
+    }
+
+    async fn drop_connection(&mut self) {
+        if let Some(conn) = self.active_conn.take() {
+            conn.shutdown();
+        }
+        self.stop_presence().await;
+        self.last_heartbeat = None;
+        self.last_pushed_status = None;
+        self.ctx.state.clear_deck_session();
+    }
+
+    async fn stop_presence(&mut self) {
+        self.stub_manager.stop_stub().await;
+        self.rpc_presence.stop().await;
+        self.active_game = None;
+        self.ctx.state.update_deck_session(|s| {
+            s.deck_game_name = None;
+            s.presence = PcPresenceState::Idle;
+        });
+        self.push_status_if_changed(false);
+    }
+
+    async fn apply_active_game(&mut self, game: &GameInfo) {
+        self.active_game = Some(game.clone());
+        let has_sdk_ipc = self
+            .active_conn
+            .as_ref()
+            .is_some_and(|c| !c.ipc_channels.is_empty());
+
+        let matched = {
+            let db = self.ctx.db.read();
+            db.resolve_game(game, OsKind::current(), &self.ctx.custom_mappings)
+        };
+
+        let next_presence = if let Some(matched_game) = matched {
+            match matched_game.strategy {
+                PresenceStrategy::Stub(target) => {
+                    self.rpc_presence.stop().await;
+                    match self
+                        .stub_manager
+                        .start_stub(&matched_game.name, &target, game)
+                        .await
+                    {
+                        Ok(path) => Some(PcPresenceState::Stub {
+                            game_name: matched_game.name,
+                            discord_app_id: target.discord_app_id,
+                            stub_path: path.display().to_string(),
+                        }),
+                        Err(err) => {
+                            warn!(error = %err, game = %matched_game.name, "failed to launch stub process");
+                            Some(PcPresenceState::LaunchFailed {
+                                game_name: matched_game.name,
+                                discord_app_id: target.discord_app_id,
+                            })
+                        }
+                    }
+                }
+                PresenceStrategy::RpcFallback { discord_app_id } => {
+                    self.stub_manager.stop_stub().await;
+                    if has_sdk_ipc {
+                        self.rpc_presence.pause_for_sdk_ipc().await;
+                        Some(PcPresenceState::PausedForSdkIpc {
+                            game_name: matched_game.name,
+                            discord_app_id,
+                        })
+                    } else {
+                        match self
+                            .rpc_presence
+                            .ensure_active(
+                                &discord_app_id,
+                                &matched_game.name,
+                                self.ctx.discord_ipc_override.as_deref(),
+                            )
+                            .await
+                        {
+                            EnsureOutcome::AlreadyActive => Some(PcPresenceState::RpcFallback {
+                                game_name: matched_game.name,
+                                discord_app_id,
+                            }),
+                            EnsureOutcome::Connecting => None,
+                        }
+                    }
+                }
+            }
+        } else {
+            self.stub_manager.stop_stub().await;
+            self.rpc_presence.stop().await;
+            Some(PcPresenceState::Unmatched)
+        };
+
+        let game_name = game.name.clone();
+        self.ctx.state.update_deck_session(|s| {
+            s.deck_game_name = Some(game_name);
+            if let Some(presence) = next_presence {
+                s.presence = presence;
+            }
+        });
+        self.push_status_if_changed(false);
+    }
+
+    fn handle_rpc_event(&mut self, event: RpcEvent) {
+        if !self.rpc_presence.handle_event(&event) {
+            return;
+        }
+        let has_sdk_ipc = self
+            .active_conn
+            .as_ref()
+            .is_some_and(|c| !c.ipc_channels.is_empty());
+        if self.active_game.is_none() || has_sdk_ipc {
+            return;
+        }
+
+        let presence = match event {
+            RpcEvent::Active {
+                game_name,
+                discord_app_id,
+                ..
+            } => PcPresenceState::RpcFallback {
+                game_name,
+                discord_app_id,
+            },
+            RpcEvent::Failed {
+                game_name,
+                discord_app_id,
+                error,
+                ..
+            } => {
+                warn!(
+                    game = %game_name,
+                    discord_app_id = %discord_app_id,
+                    error = %error,
+                    "failed to start fallback Discord IPC activity"
+                );
+                PcPresenceState::LaunchFailed {
+                    game_name,
+                    discord_app_id: Some(discord_app_id),
+                }
+            }
+            RpcEvent::Closed {
+                game_name,
+                discord_app_id,
+                ..
+            } => {
+                debug!(
+                    game = %game_name,
+                    discord_app_id = %discord_app_id,
+                    "fallback Discord IPC activity closed"
+                );
+                PcPresenceState::LaunchFailed {
+                    game_name,
+                    discord_app_id: Some(discord_app_id),
+                }
+            }
+        };
+
+        self.ctx.state.update_deck_session(|s| {
+            s.presence = presence;
+        });
+        self.push_status_if_changed(false);
+    }
+
+    async fn remove_ipc_channel(&mut self, channel: ChannelId) {
+        let now_empty_and_removed = {
+            let Some(ref mut conn) = self.active_conn else {
+                return;
+            };
+            let removed = conn.ipc_channels.remove(&channel).is_some();
+            if removed {
+                let count = u32::try_from(conn.ipc_channels.len()).unwrap_or(u32::MAX);
+                self.ctx.state.update_deck_session(|s| {
+                    s.ipc_active_channels = count;
+                });
+            }
+            removed && conn.ipc_channels.is_empty()
+        };
+
+        if now_empty_and_removed && let Some(game) = self.active_game.clone() {
+            self.apply_active_game(&game).await;
+        } else {
+            self.push_status_if_changed(false);
+        }
+    }
+
+    async fn handle_frame(&mut self, frame: Frame) {
+        match frame {
+            Frame::Control(data) => {
+                if let Ok(msg) = serde_json::from_slice::<ClientMessage>(&data) {
+                    self.handle_control_message(msg).await;
+                }
+            }
+            Frame::IpcOpen(channel) => self.handle_ipc_open(channel).await,
+            Frame::IpcData { channel, payload } => self.handle_ipc_data(channel, payload).await,
+            Frame::IpcClose(channel) => self.remove_ipc_channel(channel).await,
+        }
+    }
+
+    async fn handle_control_message(&mut self, msg: ClientMessage) {
+        match msg {
+            ClientMessage::GameStarted(game) | ClientMessage::GameHeartbeat(game) => {
+                self.last_heartbeat = Some(Instant::now());
+                self.apply_active_game(&game).await;
+            }
+            ClientMessage::GameStopped => {
+                self.last_heartbeat = None;
+                self.stop_presence().await;
+            }
+            ClientMessage::RefreshDetectableDb => {
+                if let Err(err) =
+                    DetectableDb::refresh_shared(&self.ctx.cache_dir, &self.ctx.db, &self.ctx.state)
+                        .await
+                {
+                    warn!(error = %err, "failed refreshing Discord detectable DB");
+                }
+                self.push_status_if_changed(true);
+            }
+            ClientMessage::Ping => {
+                if let Some(ref conn) = self.active_conn
+                    && let Ok(f) = Frame::server_message(&ServerMessage::Pong)
+                {
+                    let _ = conn.out_tx.try_send(f);
+                }
+            }
+            ClientMessage::PairRequest { .. } | ClientMessage::AuthResponse { .. } => {}
+        }
+    }
+
+    async fn handle_ipc_open(&mut self, channel: ChannelId) {
+        let (out_tx, ipc_closed_tx, child_cancel) = {
+            let Some(ref conn) = self.active_conn else {
+                return;
+            };
+            if conn.ipc_channels.len() >= MAX_IPC_CHANNELS
+                || conn.ipc_channels.contains_key(&channel)
+            {
+                warn!(%channel, "rejected Discord IPC channel open");
+                let _ = conn.out_tx.try_send(Frame::IpcClose(channel));
+                return;
+            }
+            (
+                conn.out_tx.clone(),
+                conn.ipc_closed_tx.clone(),
+                conn.cancel.child_token(),
+            )
+        };
+
+        if let Some(tx) = spawn_ipc_bridge(
+            channel,
+            self.ctx.discord_ipc_override.clone(),
+            out_tx.clone(),
+            ipc_closed_tx,
+            child_cancel,
+        )
+        .await
+        {
+            let count = {
+                let Some(ref mut conn) = self.active_conn else {
+                    return;
+                };
+                conn.ipc_channels.insert(channel, tx);
+                u32::try_from(conn.ipc_channels.len()).unwrap_or(u32::MAX)
+            };
+            self.rpc_presence.pause_for_sdk_ipc().await;
+            self.ctx.state.update_deck_session(|s| {
+                if let PcPresenceState::RpcFallback {
+                    game_name,
+                    discord_app_id,
+                } = core::mem::take(&mut s.presence)
+                {
+                    s.presence = PcPresenceState::PausedForSdkIpc {
+                        game_name,
+                        discord_app_id,
+                    };
+                }
+                s.ipc_active_channels = count;
+            });
+            self.push_status_if_changed(false);
+        } else {
+            let _ = out_tx.try_send(Frame::IpcClose(channel));
+        }
+    }
+
+    async fn handle_ipc_data(&mut self, channel: ChannelId, payload: Vec<u8>) {
+        let close_reason = {
+            let Some(ref conn) = self.active_conn else {
+                return;
+            };
+            match conn.ipc_channels.get(&channel) {
+                Some(tx) => match tx.try_send(payload) {
+                    Ok(()) => None,
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        warn!(%channel, "closing stalled Discord IPC channel (backpressure)");
+                        Some(true)
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => Some(true),
+                },
+                None => Some(false),
+            }
+        };
+        if let Some(was_registered) = close_reason {
+            if let Some(ref conn) = self.active_conn {
+                let _ = conn.out_tx.try_send(Frame::IpcClose(channel));
+            }
+            if was_registered {
+                self.remove_ipc_channel(channel).await;
             }
         }
-    });
+    }
 
-    // Push initial status snapshot right after authentication.
-    push_status(&ctx, &out_tx).await;
+    fn push_status_if_changed(&mut self, force: bool) {
+        let Some(ref conn) = self.active_conn else {
+            return;
+        };
+        let status = self.ctx.state.snapshot().to_pc_status();
+        if !force && self.last_pushed_status.as_ref() == Some(&status) {
+            return;
+        }
+        if let Ok(frame) = Frame::server_message(&ServerMessage::PcStatus(status.clone()))
+            && conn.out_tx.try_send(frame).is_ok()
+        {
+            self.last_pushed_status = Some(status);
+        }
+    }
+}
 
-    let mut ipc_channels: HashMap<ChannelId, mpsc::Sender<Vec<u8>>> = HashMap::new();
-    let (ipc_closed_tx, mut ipc_closed_rx) = mpsc::channel::<ChannelId>(64);
-    let mut last_heartbeat: Option<Instant> = None;
+enum LoopAction {
+    Shutdown,
+    Auth(Option<AuthenticatedSession>),
+    Rpc(Option<RpcEvent>),
+    Watchdog,
+    IpcClosed(Option<ChannelId>),
+    Incoming(Result<Option<Frame>, deck_discord_protocol::ProtocolError>),
+}
+
+async fn run_session_loop(
+    ctx: Arc<ServerContext>,
+    mut auth_rx: mpsc::Receiver<AuthenticatedSession>,
+    stub_manager: StubManager,
+    rpc_presence: RpcPresenceManager,
+    mut rpc_events_rx: mpsc::Receiver<RpcEvent>,
+    shutdown: CancellationToken,
+) {
+    let mut session = SessionState::new(ctx, stub_manager, rpc_presence);
     let mut watchdog = tokio::time::interval(Duration::from_secs(2));
     watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
-        tokio::select! {
-            () = shutdown.cancelled() => break,
-            _ = watchdog.tick() => {
-                if let Some(last) = last_heartbeat
-                    && last.elapsed() > ctx.heartbeat_timeout
+        let (closed_fut, read_fut) = match session.active_conn.as_mut() {
+            Some(conn) => (Some(&mut conn.ipc_closed_rx), Some(&mut conn.frame_reader)),
+            None => (None, None),
+        };
+        let mut closed_rx = closed_fut;
+        let mut frame_reader = read_fut;
+
+        let action = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => LoopAction::Shutdown,
+            maybe_auth = auth_rx.recv() => LoopAction::Auth(maybe_auth),
+            maybe_rpc = rpc_events_rx.recv() => LoopAction::Rpc(maybe_rpc),
+            _ = watchdog.tick() => LoopAction::Watchdog,
+            closed_ch = async {
+                match closed_rx.as_deref_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => core::future::pending().await,
+                }
+            } => LoopAction::IpcClosed(closed_ch),
+            incoming = async {
+                match frame_reader.as_deref_mut() {
+                    Some(reader) => reader.read_frame().await,
+                    None => core::future::pending().await,
+                }
+            } => LoopAction::Incoming(incoming),
+        };
+
+        match action {
+            LoopAction::Auth(Some(next)) => session.replace_connection(next, &shutdown),
+            LoopAction::Shutdown | LoopAction::Auth(None) => break,
+            LoopAction::Rpc(Some(ev)) => session.handle_rpc_event(ev),
+            LoopAction::Rpc(None) | LoopAction::IpcClosed(None) => {}
+            LoopAction::Watchdog => {
+                if let Some(last) = session.last_heartbeat
+                    && last.elapsed() > session.ctx.heartbeat_timeout
                 {
-                    warn!(timeout_secs = ctx.heartbeat_timeout.as_secs(), "Deck game heartbeat timed out; stopping stub");
-                    stop_active_game(&ctx, &out_tx).await;
-                    last_heartbeat = None;
-                }
-            },
-            Some(closed_ch) = ipc_closed_rx.recv() => {
-                remove_ipc_channel(&mut ipc_channels, closed_ch, &ctx, &out_tx).await;
-            },
-            frame_res = read_frame(&mut reader) => {
-                let Ok(Some(frame)) = frame_res else { break };
-                match frame {
-                    Frame::Control(data) => {
-                        let Ok(msg) = serde_json::from_slice::<ClientMessage>(&data) else {
-                            continue;
-                        };
-                        match msg {
-                            ClientMessage::GameStarted(game) | ClientMessage::GameHeartbeat(game) => {
-                                last_heartbeat = Some(Instant::now());
-                                apply_active_game(&ctx, &game, !ipc_channels.is_empty(), &out_tx).await;
-                            },
-                            ClientMessage::GameStopped => {
-                                last_heartbeat = None;
-                                stop_active_game(&ctx, &out_tx).await;
-                            },
-                            ClientMessage::RefreshDetectableDb => {
-                                if let Err(err) =
-                                    DetectableDb::refresh_shared(&ctx.cache_dir, &ctx.db, &ctx.state).await
-                                {
-                                    warn!(error = %err, "failed refreshing Discord detectable DB");
-                                }
-                                push_status(&ctx, &out_tx).await;
-                            },
-                            ClientMessage::Ping => {
-                                if let Ok(f) = Frame::server_message(&ServerMessage::Pong) {
-                                    let _ = out_tx.send(f).await;
-                                }
-                            },
-                            ClientMessage::PairRequest { .. } | ClientMessage::AuthResponse { .. } => {},
-                        }
-                    },
-                    Frame::IpcOpen(channel) => {
-                        if ipc_channels.len() >= MAX_IPC_CHANNELS || ipc_channels.contains_key(&channel) {
-                            warn!(%channel, "rejected Discord IPC channel open");
-                            let _ = out_tx.send(Frame::IpcClose(channel)).await;
-                            continue;
-                        }
-                        if let Some(tx) = spawn_ipc_bridge(
-                            channel,
-                            ctx.discord_ipc_override.clone(),
-                            out_tx.clone(),
-                            ipc_closed_tx.clone(),
-                            shutdown.child_token(),
-                        ).await {
-                            ipc_channels.insert(channel, tx);
-                            ctx.rpc_presence.lock().await.pause_for_sdk_ipc().await;
-                            ctx.state.update_snapshot(|s| {
-                                if let PcPresenceState::RpcFallback {
-                                    game_name,
-                                    discord_app_id,
-                                } = core::mem::take(&mut s.presence)
-                                {
-                                    s.presence = PcPresenceState::PausedForSdkIpc {
-                                        game_name,
-                                        discord_app_id,
-                                    };
-                                }
-                                s.ipc_active_channels =
-                                    u32::try_from(ipc_channels.len()).unwrap_or(u32::MAX);
-                            });
-                            push_status(&ctx, &out_tx).await;
-                        } else {
-                            let _ = out_tx.send(Frame::IpcClose(channel)).await;
-                        }
-                    },
-                    Frame::IpcData { channel, payload } => {
-                        if let Some(tx) = ipc_channels.get(&channel) {
-                            if tx.send(payload).await.is_err() {
-                                remove_ipc_channel(&mut ipc_channels, channel, &ctx, &out_tx).await;
-                                let _ = out_tx.send(Frame::IpcClose(channel)).await;
-                            }
-                        } else {
-                            let _ = out_tx.send(Frame::IpcClose(channel)).await;
-                        }
-                    },
-                    Frame::IpcClose(channel) => {
-                        remove_ipc_channel(&mut ipc_channels, channel, &ctx, &out_tx).await;
-                    },
-                }
-            },
-        }
-    }
-
-    ipc_channels.clear();
-    if ctx.state.end_session(session_id) {
-        ctx.stub_manager.lock().await.stop_stub().await;
-        ctx.rpc_presence.lock().await.stop().await;
-    }
-    drop(out_tx);
-    let _ = writer_task.await;
-    Ok(())
-}
-
-async fn remove_ipc_channel(
-    ipc_channels: &mut HashMap<ChannelId, mpsc::Sender<Vec<u8>>>,
-    channel: ChannelId,
-    ctx: &ServerContext,
-    out_tx: &mpsc::Sender<Frame>,
-) {
-    if ipc_channels.remove(&channel).is_some() {
-        ctx.state.update_snapshot(|s| {
-            s.ipc_active_channels = u32::try_from(ipc_channels.len()).unwrap_or(u32::MAX);
-        });
-        push_status(ctx, out_tx).await;
-    }
-}
-
-async fn apply_active_game(
-    ctx: &ServerContext,
-    game: &GameInfo,
-    has_sdk_ipc: bool,
-    out_tx: &mpsc::Sender<Frame>,
-) {
-    let matched = {
-        let db = ctx.db.read();
-        db.resolve_game(game, OsKind::current(), &ctx.custom_mappings)
-    };
-
-    let presence = if let Some(matched_game) = matched {
-        match matched_game.strategy {
-            PresenceStrategy::Stub(target) => {
-                ctx.rpc_presence.lock().await.stop().await;
-                let start_result = ctx
-                    .stub_manager
-                    .lock()
-                    .await
-                    .start_stub(&matched_game.name, &target, game)
-                    .await;
-                match start_result {
-                    Ok(path) => PcPresenceState::Stub {
-                        game_name: matched_game.name,
-                        discord_app_id: target.discord_app_id,
-                        stub_path: path.display().to_string(),
-                    },
-                    Err(err) => {
-                        warn!(error = %err, game = %matched_game.name, "failed to launch stub process");
-                        PcPresenceState::LaunchFailed {
-                            game_name: matched_game.name,
-                            discord_app_id: target.discord_app_id,
-                        }
-                    }
+                    warn!(
+                        timeout_secs = session.ctx.heartbeat_timeout.as_secs(),
+                        "Deck game heartbeat timed out; stopping active presence"
+                    );
+                    session.last_heartbeat = None;
+                    session.stop_presence().await;
                 }
             }
-            PresenceStrategy::RpcFallback {
-                discord_app_id: app_id,
-            } => {
-                ctx.stub_manager.lock().await.stop_stub().await;
-                if has_sdk_ipc {
-                    ctx.rpc_presence.lock().await.pause_for_sdk_ipc().await;
-                    PcPresenceState::PausedForSdkIpc {
-                        game_name: matched_game.name,
-                        discord_app_id: app_id,
-                    }
-                } else {
-                    match ctx
-                        .rpc_presence
-                        .lock()
-                        .await
-                        .ensure_active(
-                            &app_id,
-                            &matched_game.name,
-                            ctx.discord_ipc_override.as_deref(),
-                        )
-                        .await
-                    {
-                        Ok(()) => PcPresenceState::RpcFallback {
-                            game_name: matched_game.name,
-                            discord_app_id: app_id,
-                        },
-                        Err(err) => {
-                            warn!(
-                                error = %err,
-                                game = %matched_game.name,
-                                discord_app_id = %app_id,
-                                "failed to start fallback Discord IPC activity"
-                            );
-                            PcPresenceState::LaunchFailed {
-                                game_name: matched_game.name,
-                                discord_app_id: Some(app_id),
-                            }
-                        }
-                    }
-                }
+            LoopAction::IpcClosed(Some(channel)) => session.remove_ipc_channel(channel).await,
+            LoopAction::Incoming(Ok(Some(frame))) => session.handle_frame(frame).await,
+            LoopAction::Incoming(Ok(None) | Err(_)) => {
+                debug!("active Steam Deck session closed");
+                session.drop_connection().await;
             }
         }
-    } else {
-        ctx.stub_manager.lock().await.stop_stub().await;
-        ctx.rpc_presence.lock().await.stop().await;
-        PcPresenceState::Unmatched
-    };
-
-    ctx.state.update_snapshot(|s| {
-        s.deck_game_name = Some(game.name.clone());
-        s.presence = presence;
-    });
-    push_status(ctx, out_tx).await;
-}
-
-async fn stop_active_game(ctx: &ServerContext, out_tx: &mpsc::Sender<Frame>) {
-    ctx.stub_manager.lock().await.stop_stub().await;
-    ctx.rpc_presence.lock().await.stop().await;
-    ctx.state.update_snapshot(|s| {
-        s.deck_game_name = None;
-        s.presence = PcPresenceState::Idle;
-    });
-    push_status(ctx, out_tx).await;
-}
-
-async fn push_status(ctx: &ServerContext, out_tx: &mpsc::Sender<Frame>) {
-    let status = ctx.state.snapshot().to_server_status();
-    if let Ok(frame) = Frame::server_message(&status) {
-        let _ = out_tx.send(frame).await;
     }
+
+    if let Some(conn) = session.active_conn.take() {
+        conn.shutdown();
+    }
+    session.stub_manager.stop_stub().await;
+    session.rpc_presence.stop().await;
+    session.ctx.state.clear_deck_session();
 }
 
 async fn spawn_ipc_bridge(
@@ -505,8 +788,8 @@ async fn spawn_ipc_bridge(
                 },
             }
         }
-        let _ = out_tx.send(Frame::IpcClose(channel)).await;
-        let _ = ipc_closed_tx.send(channel).await;
+        let _ = out_tx.try_send(Frame::IpcClose(channel));
+        let _ = ipc_closed_tx.try_send(channel);
     });
 
     Some(to_ipc_tx)

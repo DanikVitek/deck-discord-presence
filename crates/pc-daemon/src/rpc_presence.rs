@@ -1,5 +1,4 @@
 use core::sync::atomic::{
-    AtomicBool,
     AtomicU64,
     Ordering,
 };
@@ -27,6 +26,7 @@ use tokio::io::{
     AsyncWrite,
     AsyncWriteExt,
 };
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{
@@ -46,12 +46,40 @@ const MAX_RPC_FRAME_LEN: usize = 1024 * 1024;
 const RPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// Lifecycle events emitted by background fallback RPC tasks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RpcEvent {
+    Active {
+        generation: u64,
+        game_name: String,
+        discord_app_id: DiscordAppId,
+    },
+    Failed {
+        generation: u64,
+        game_name: String,
+        discord_app_id: DiscordAppId,
+        error: String,
+    },
+    Closed {
+        generation: u64,
+        game_name: String,
+        discord_app_id: DiscordAppId,
+    },
+}
+
+/// Immediate result of calling [`RpcPresenceManager::ensure_active`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnsureOutcome {
+    AlreadyActive,
+    Connecting,
+}
+
 #[derive(Debug)]
-struct ActiveRpcPresence {
+struct RpcTask {
+    generation: u64,
     discord_app_id: DiscordAppId,
     game_name: String,
     started_at: u64,
-    alive: Arc<AtomicBool>,
     cancel: CancellationToken,
     task: JoinHandle<()>,
 }
@@ -64,110 +92,175 @@ enum RpcState {
         discord_app_id: DiscordAppId,
         started_at: u64,
     },
-    Active(ActiveRpcPresence),
+    Connecting(RpcTask),
+    Active(RpcTask),
 }
 
 /// Manages a fallback Discord local IPC `SET_ACTIVITY` connection for detectable games
 /// that have no executable entries in Discord's catalog.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RpcPresenceManager {
     state: RpcState,
-    nonce_counter: AtomicU64,
+    events_tx: mpsc::Sender<RpcEvent>,
+    next_generation: u64,
+    nonce_counter: Arc<AtomicU64>,
 }
 
 impl RpcPresenceManager {
-    /// Creates a new idle [`RpcPresenceManager`].
+    /// Creates a new idle [`RpcPresenceManager`] and its lifecycle event receiver.
     #[must_use]
-    pub const fn new() -> Self {
-        Self {
+    pub fn new() -> (Self, mpsc::Receiver<RpcEvent>) {
+        let (events_tx, events_rx) = mpsc::channel(16);
+        let manager = Self {
             state: RpcState::Idle,
-            nonce_counter: AtomicU64::new(1),
-        }
+            events_tx,
+            next_generation: 1,
+            nonce_counter: Arc::new(AtomicU64::new(1)),
+        };
+        (manager, events_rx)
     }
 
-    /// Ensures fallback Rich Presence is active on local Discord IPC for `app_id`.
+    /// Ensures fallback Rich Presence is connecting or active on local Discord IPC for `app_id`.
     ///
-    /// Reuses the live connection when `app_id` matches and preserves the original
-    /// elapsed start timestamp across heartbeats, SDK pauses, and Discord restarts.
+    /// Never blocks the caller on Discord IPC I/O; completion and failures are reported via
+    /// [`RpcEvent`] messages and applied with [`Self::handle_event`].
     pub async fn ensure_active(
         &mut self,
         app_id: &DiscordAppId,
         game_name: &str,
         discord_ipc_override: Option<&Path>,
-    ) -> Result<()> {
-        if let RpcState::Active(ref active) = self.state
-            && active.discord_app_id == *app_id
-            && active.alive.load(Ordering::Acquire)
-        {
-            return Ok(());
+    ) -> EnsureOutcome {
+        match self.state {
+            RpcState::Active(ref task)
+                if task.discord_app_id == *app_id && !task.task.is_finished() =>
+            {
+                return EnsureOutcome::AlreadyActive;
+            }
+            RpcState::Connecting(ref task)
+                if task.discord_app_id == *app_id && !task.task.is_finished() =>
+            {
+                return EnsureOutcome::Connecting;
+            }
+            _ => {}
         }
 
         let started_at = self.pause_and_reuse_start(app_id).await;
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
 
-        let ipc = LocalDiscordIpc::connect(discord_ipc_override).await?;
-        let (mut reader, mut writer) = ipc.into_split();
-
-        let handshake_payload = serde_json::to_vec(&json!({
-            "v": 1,
-            "client_id": app_id.as_str(),
-        }))
-        .context("failed to encode Discord IPC handshake")?;
-        tokio::time::timeout(
-            RPC_IO_TIMEOUT,
-            write_ipc_packet(&mut writer, OP_HANDSHAKE, &handshake_payload),
-        )
-        .await
-        .context("timed out sending Discord IPC handshake")??;
-
-        await_handshake_ready(&mut reader, &mut writer).await?;
-
-        let set_nonce = self.next_nonce();
-        let set_payload = serde_json::to_vec(&json!({
-            "cmd": "SET_ACTIVITY",
-            "args": {
-                "pid": std::process::id(),
-                "activity": {
-                    "timestamps": {
-                        "start": started_at,
-                    },
-                },
-            },
-            "nonce": set_nonce,
-        }))
-        .context("failed to encode Discord IPC SET_ACTIVITY")?;
-        tokio::time::timeout(
-            RPC_IO_TIMEOUT,
-            write_ipc_packet(&mut writer, OP_FRAME, &set_payload),
-        )
-        .await
-        .context("timed out sending Discord IPC SET_ACTIVITY")??;
-
-        await_nonce_reply(&mut reader, &mut writer, &set_nonce).await?;
-
-        let alive = Arc::new(AtomicBool::new(true));
-        let task_alive = Arc::clone(&alive);
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
-        let clear_nonce = self.next_nonce();
+        let events_tx = self.events_tx.clone();
+        let task_app_id = app_id.clone();
+        let task_game_name = game_name.to_owned();
+        let override_path = discord_ipc_override.map(Path::to_path_buf);
+        let set_nonce = next_nonce(&self.nonce_counter);
+        let clear_nonce = next_nonce(&self.nonce_counter);
+
         let task = tokio::spawn(async move {
-            run_rpc_loop(reader, writer, task_cancel, clear_nonce).await;
-            task_alive.store(false, Ordering::Release);
+            let connect_res = tokio::select! {
+                () = task_cancel.cancelled() => return,
+                res = connect_and_set_activity(
+                    &task_app_id,
+                    started_at,
+                    override_path.as_deref(),
+                    &set_nonce,
+                ) => res,
+            };
+
+            let (reader, writer) = match connect_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if !task_cancel.is_cancelled() {
+                        let _ = events_tx
+                            .send(RpcEvent::Failed {
+                                generation,
+                                game_name: task_game_name,
+                                discord_app_id: task_app_id,
+                                error: err.to_string(),
+                            })
+                            .await;
+                    }
+                    return;
+                }
+            };
+
+            if task_cancel.is_cancelled() {
+                return;
+            }
+
+            let _ = events_tx
+                .send(RpcEvent::Active {
+                    generation,
+                    game_name: task_game_name.clone(),
+                    discord_app_id: task_app_id.clone(),
+                })
+                .await;
+
+            info!(
+                game = %task_game_name,
+                discord_app_id = %task_app_id,
+                "started fallback Discord IPC activity"
+            );
+
+            run_rpc_loop(reader, writer, task_cancel.clone(), clear_nonce).await;
+
+            if !task_cancel.is_cancelled() {
+                let _ = events_tx
+                    .send(RpcEvent::Closed {
+                        generation,
+                        game_name: task_game_name,
+                        discord_app_id: task_app_id,
+                    })
+                    .await;
+            }
         });
 
-        info!(
-            game = %game_name,
-            discord_app_id = %app_id,
-            "started fallback Discord IPC activity"
-        );
-        self.state = RpcState::Active(ActiveRpcPresence {
+        self.state = RpcState::Connecting(RpcTask {
+            generation,
             discord_app_id: app_id.clone(),
             game_name: game_name.to_owned(),
             started_at,
-            alive,
             cancel,
             task,
         });
-        Ok(())
+        EnsureOutcome::Connecting
+    }
+
+    /// Applies an [`RpcEvent`] from a background RPC task.
+    ///
+    /// Returns `true` when the event matches the current active generation and mutated state.
+    pub fn handle_event(&mut self, event: &RpcEvent) -> bool {
+        match event {
+            RpcEvent::Active { generation, .. } => {
+                if matches!(self.state, RpcState::Connecting(ref t) if t.generation == *generation)
+                    && let RpcState::Connecting(task) = core::mem::take(&mut self.state)
+                {
+                    self.state = RpcState::Active(task);
+                    return true;
+                }
+                false
+            }
+            RpcEvent::Failed { generation, .. } | RpcEvent::Closed { generation, .. } => {
+                let matches = match self.state {
+                    RpcState::Connecting(ref t) | RpcState::Active(ref t) => {
+                        t.generation == *generation
+                    }
+                    RpcState::Idle | RpcState::Paused { .. } => false,
+                };
+                if !matches {
+                    return false;
+                }
+                let prev = core::mem::take(&mut self.state);
+                if let RpcState::Connecting(task) | RpcState::Active(task) = prev {
+                    self.state = RpcState::Paused {
+                        discord_app_id: task.discord_app_id,
+                        started_at: task.started_at,
+                    };
+                }
+                true
+            }
+        }
     }
 
     /// Pauses the fallback RPC activity because the game opened its own Discord SDK IPC channel.
@@ -175,34 +268,39 @@ impl RpcPresenceManager {
     /// Keeps the original start timestamp intact so elapsed time stays continuous if fallback
     /// resumes.
     pub async fn pause_for_sdk_ipc(&mut self) {
-        if let RpcState::Active(active) = core::mem::take(&mut self.state) {
-            let discord_app_id = active.discord_app_id.clone();
-            let started_at = active.started_at;
-            stop_task(active).await;
-            self.state = RpcState::Paused {
-                discord_app_id,
-                started_at,
-            };
+        match core::mem::take(&mut self.state) {
+            RpcState::Connecting(task) | RpcState::Active(task) => {
+                let discord_app_id = task.discord_app_id.clone();
+                let started_at = task.started_at;
+                stop_task(task).await;
+                self.state = RpcState::Paused {
+                    discord_app_id,
+                    started_at,
+                };
+            }
+            other => self.state = other,
         }
     }
 
-    /// Stops any active fallback RPC connection and forgets the tracked game start timestamp.
+    /// Stops any active or connecting fallback RPC task and forgets the start timestamp.
     pub async fn stop(&mut self) {
-        if let RpcState::Active(active) = core::mem::take(&mut self.state) {
-            stop_task(active).await;
+        if let RpcState::Connecting(task) | RpcState::Active(task) =
+            core::mem::take(&mut self.state)
+        {
+            stop_task(task).await;
         }
     }
 
     async fn pause_and_reuse_start(&mut self, app_id: &DiscordAppId) -> u64 {
         let prev = core::mem::take(&mut self.state);
         let started_at = match prev {
-            RpcState::Active(active) => {
-                let ts = if active.discord_app_id == *app_id {
-                    active.started_at
+            RpcState::Connecting(task) | RpcState::Active(task) => {
+                let ts = if task.discord_app_id == *app_id {
+                    task.started_at
                 } else {
                     now_unix_secs()
                 };
-                stop_task(active).await;
+                stop_task(task).await;
                 ts
             }
             RpcState::Paused {
@@ -217,21 +315,71 @@ impl RpcPresenceManager {
         };
         started_at
     }
-
-    fn next_nonce(&self) -> String {
-        let seq = self.nonce_counter.fetch_add(1, Ordering::Relaxed);
-        format!("deck-discord-{seq}")
-    }
 }
 
-async fn stop_task(active: ActiveRpcPresence) {
-    active.cancel.cancel();
-    let _ = tokio::time::timeout(STOP_TIMEOUT, active.task).await;
+fn next_nonce(counter: &AtomicU64) -> String {
+    let seq = counter.fetch_add(1, Ordering::Relaxed);
+    format!("deck-discord-{seq}")
+}
+
+async fn stop_task(task: RpcTask) {
+    task.cancel.cancel();
+    let _ = tokio::time::timeout(STOP_TIMEOUT, task.task).await;
     info!(
-        game = %active.game_name,
-        discord_app_id = %active.discord_app_id,
+        game = %task.game_name,
+        discord_app_id = %task.discord_app_id,
         "stopped fallback Discord IPC activity"
     );
+}
+
+async fn connect_and_set_activity(
+    app_id: &DiscordAppId,
+    started_at: u64,
+    discord_ipc_override: Option<&Path>,
+    set_nonce: &str,
+) -> Result<(
+    impl AsyncRead + Unpin + Send + 'static,
+    impl AsyncWrite + Unpin + Send + 'static,
+)> {
+    let ipc = LocalDiscordIpc::connect(discord_ipc_override).await?;
+    let (mut reader, mut writer) = ipc.into_split();
+
+    let handshake_payload = serde_json::to_vec(&json!({
+        "v": 1,
+        "client_id": app_id.as_str(),
+    }))
+    .context("failed to encode Discord IPC handshake")?;
+    tokio::time::timeout(
+        RPC_IO_TIMEOUT,
+        write_ipc_packet(&mut writer, OP_HANDSHAKE, &handshake_payload),
+    )
+    .await
+    .context("timed out sending Discord IPC handshake")??;
+
+    await_handshake_ready(&mut reader, &mut writer).await?;
+
+    let set_payload = serde_json::to_vec(&json!({
+        "cmd": "SET_ACTIVITY",
+        "args": {
+            "pid": std::process::id(),
+            "activity": {
+                "timestamps": {
+                    "start": started_at,
+                },
+            },
+        },
+        "nonce": set_nonce,
+    }))
+    .context("failed to encode Discord IPC SET_ACTIVITY")?;
+    tokio::time::timeout(
+        RPC_IO_TIMEOUT,
+        write_ipc_packet(&mut writer, OP_FRAME, &set_payload),
+    )
+    .await
+    .context("timed out sending Discord IPC SET_ACTIVITY")??;
+
+    await_nonce_reply(&mut reader, &mut writer, set_nonce).await?;
+    Ok((reader, writer))
 }
 
 async fn await_handshake_ready<R, W>(reader: &mut R, writer: &mut W) -> Result<()>
@@ -473,15 +621,25 @@ mod tests {
         });
 
         let app_id = DiscordAppId("1428172026623037490".to_owned());
-        let mut mgr = RpcPresenceManager::new();
-        mgr.ensure_active(&app_id, "Esoteric Ebb", Some(&sock_path))
+        let (mut mgr, mut events_rx) = RpcPresenceManager::new();
+        assert_eq!(
+            mgr.ensure_active(&app_id, "Esoteric Ebb", Some(&sock_path))
+                .await,
+            EnsureOutcome::Connecting
+        );
+        let ev = tokio::time::timeout(Duration::from_secs(5), events_rx.recv())
             .await
-            .expect("first ensure_active");
+            .expect("rpc event timeout")
+            .expect("rpc event");
+        assert!(matches!(ev, RpcEvent::Active { .. }));
+        assert!(mgr.handle_event(&ev));
+
         // Second call with same active app ID should reuse the existing connection.
-        mgr.ensure_active(&app_id, "Esoteric Ebb", Some(&sock_path))
-            .await
-            .expect("second ensure_active");
-        // Yield briefly so the mock server's ping/pong exchanges cleanly before stop.
+        assert_eq!(
+            mgr.ensure_active(&app_id, "Esoteric Ebb", Some(&sock_path))
+                .await,
+            EnsureOutcome::AlreadyActive
+        );
         tokio::time::sleep(Duration::from_millis(30)).await;
         mgr.stop().await;
 
@@ -493,7 +651,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handshake_close_returns_error() {
+    async fn handshake_close_reports_failed_event() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let sock_path = tmp.path().join("discord-ipc-0");
         let listener = UnixListener::bind(&sock_path).expect("bind mock discord ipc");
@@ -511,16 +669,46 @@ mod tests {
         });
 
         let app_id = DiscordAppId("999999".to_owned());
-        let mut mgr = RpcPresenceManager::new();
-        let err = mgr
-            .ensure_active(&app_id, "Bad Game", Some(&sock_path))
+        let (mut mgr, mut events_rx) = RpcPresenceManager::new();
+        assert_eq!(
+            mgr.ensure_active(&app_id, "Bad Game", Some(&sock_path))
+                .await,
+            EnsureOutcome::Connecting
+        );
+        let ev = tokio::time::timeout(Duration::from_secs(5), events_rx.recv())
             .await
-            .expect_err("handshake close must fail");
-        assert!(err.to_string().contains("Invalid Client ID"));
+            .expect("failed event timeout")
+            .expect("failed event");
+        assert!(
+            matches!(ev, RpcEvent::Failed { error, .. } if error.contains("Invalid Client ID"))
+        );
 
         tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .expect("server timed out")
             .expect("server panicked");
+    }
+
+    #[tokio::test]
+    async fn cancels_in_flight_connect_promptly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sock_path = tmp.path().join("discord-ipc-0");
+        let listener = UnixListener::bind(&sock_path).expect("bind hanging mock discord ipc");
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.expect("accept");
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let app_id = DiscordAppId("555".to_owned());
+        let (mut mgr, _events_rx) = RpcPresenceManager::new();
+        assert_eq!(
+            mgr.ensure_active(&app_id, "Hanging Game", Some(&sock_path))
+                .await,
+            EnsureOutcome::Connecting
+        );
+        tokio::time::timeout(Duration::from_millis(500), mgr.stop())
+            .await
+            .expect("stop should cancel hung connect promptly");
+        server.abort();
     }
 }
