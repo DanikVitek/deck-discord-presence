@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use deck_discord_protocol::{
-    DiscordAppId,
     GameInfo,
     OsKind,
+    PcStatusSnapshot,
     ServerMessage,
 };
 use serde::{
@@ -36,13 +36,8 @@ pub struct DeckStateSnapshot {
     pub last_error: Option<String>,
     pub config: ConfigView,
     pub active_game: Option<GameInfo>,
-    pub pc_matched_game: Option<String>,
-    pub pc_discord_app_id: Option<DiscordAppId>,
-    pub pc_stub_path: Option<String>,
-    pub pc_stub_running: bool,
-    pub pc_rpc_fallback_active: bool,
-    pub pc_ipc_active_channels: u32,
-    pub pc_detectable_db_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pc_status: Option<PcStatusSnapshot>,
     pub local_ipc_clients: u32,
     pub ipc_socket_path: Option<String>,
     pub proton_launch_option: String,
@@ -151,24 +146,9 @@ impl DeckState {
 
     /// Applies an incoming [`ServerMessage::PcStatus`] update from the PC daemon.
     pub fn apply_pc_status(&self, status: ServerMessage) {
-        if let ServerMessage::PcStatus {
-            matched_game,
-            discord_app_id,
-            stub_path,
-            stub_running,
-            rpc_fallback_active,
-            ipc_active_channels,
-            detectable_db_count,
-        } = status
-        {
+        if let ServerMessage::PcStatus(pc_status) = status {
             self.update(|s| {
-                s.pc_matched_game = matched_game;
-                s.pc_discord_app_id = discord_app_id;
-                s.pc_stub_path = stub_path;
-                s.pc_stub_running = stub_running;
-                s.pc_rpc_fallback_active = rpc_fallback_active;
-                s.pc_ipc_active_channels = ipc_active_channels;
-                s.pc_detectable_db_count = detectable_db_count;
+                s.pc_status = Some(pc_status);
             });
         }
     }

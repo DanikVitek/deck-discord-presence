@@ -26,6 +26,8 @@ pub use types::{
     DiscordAppId,
     GameInfo,
     OsKind,
+    PcPresenceState,
+    PcStatusSnapshot,
     SteamAppId,
 };
 

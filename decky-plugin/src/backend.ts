@@ -50,18 +50,26 @@ export interface ConfigPatch {
   device_name?: string;
 }
 
+export type PcPresenceState =
+  | { mode: "idle" }
+  | { mode: "unmatched" }
+  | { mode: "stub"; game_name: string; discord_app_id?: string; stub_path: string }
+  | { mode: "rpc_fallback"; game_name: string; discord_app_id: string }
+  | { mode: "paused_for_sdk_ipc"; game_name: string; discord_app_id: string }
+  | { mode: "launch_failed"; game_name: string; discord_app_id?: string };
+
+export interface PcStatusSnapshot {
+  presence: PcPresenceState;
+  ipc_active_channels: number;
+  detectable_db_count: number;
+}
+
 export interface DeckStateSnapshot {
   connection_state: ConnectionState;
   last_error?: string;
   config: ConfigView;
   active_game?: GameInfo;
-  pc_matched_game?: string;
-  pc_discord_app_id?: string;
-  pc_stub_path?: string;
-  pc_stub_running: boolean;
-  pc_rpc_fallback_active: boolean;
-  pc_ipc_active_channels: number;
-  pc_detectable_db_count: number;
+  pc_status?: PcStatusSnapshot;
   local_ipc_clients: number;
   ipc_socket_path?: string;
   proton_launch_option: string;

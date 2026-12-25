@@ -15,6 +15,7 @@ cfg_select! {
 use core::time::Duration;
 use std::sync::Arc;
 
+use deck_discord_protocol::PcPresenceState;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -39,10 +40,7 @@ pub enum TrayAction {
 pub const fn icon_kind_for(snapshot: &StatusSnapshot) -> TrayIconKind {
     if snapshot.pairing_pin.is_some() {
         TrayIconKind::PairingOpen
-    } else if snapshot.stub_running
-        || snapshot.rpc_fallback_active
-        || snapshot.deck_game_name.is_some()
-    {
+    } else if snapshot.presence.is_active() || snapshot.deck_game_name.is_some() {
         TrayIconKind::GameActive
     } else if snapshot.deck_connected {
         TrayIconKind::Connected
@@ -54,7 +52,7 @@ pub const fn icon_kind_for(snapshot: &StatusSnapshot) -> TrayIconKind {
 /// Formats the primary status label displayed at the top of the tray menu.
 #[must_use]
 pub fn format_status_line(snapshot: &StatusSnapshot) -> String {
-    if let Some(ref game) = snapshot.matched_game {
+    if let Some(game) = snapshot.presence.matched_game_name() {
         format!("Deck: Connected — {game}")
     } else if let Some(ref game) = snapshot.deck_game_name {
         format!("Deck: Playing {game} (unmatched)")
@@ -68,12 +66,13 @@ pub fn format_status_line(snapshot: &StatusSnapshot) -> String {
 /// Formats the secondary detail line describing active game relay and SDK IPC channels.
 #[must_use]
 pub fn format_detail_line(snapshot: &StatusSnapshot) -> String {
-    let activity = if snapshot.stub_running {
-        "stub"
-    } else if snapshot.rpc_fallback_active {
-        "RPC"
-    } else {
-        "idle"
+    let activity = match snapshot.presence {
+        PcPresenceState::Stub { .. } => "stub",
+        PcPresenceState::RpcFallback { .. } => "RPC",
+        PcPresenceState::PausedForSdkIpc { .. } => "SDK IPC",
+        PcPresenceState::LaunchFailed { .. } => "failed",
+        PcPresenceState::Unmatched => "unmatched",
+        PcPresenceState::Idle => "idle",
     };
     format!(
         "Activity: {activity} | SDK IPC: {} | DB: {}",

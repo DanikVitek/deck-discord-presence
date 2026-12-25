@@ -4,9 +4,9 @@ use serde::{
 };
 
 use crate::types::{
-    DiscordAppId,
     GameInfo,
     OsKind,
+    PcStatusSnapshot,
 };
 
 /// JSON control messages sent from the Steam Deck daemon to the PC daemon.
@@ -45,34 +45,16 @@ pub enum ServerMessage {
         nonce_hex: String,
         pairing_open: bool,
     },
-    /// Response to [`ClientMessage::PairRequest`].
-    PairResult {
-        ok: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        auth_token: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    },
-    /// Response to [`ClientMessage::AuthResponse`].
-    AuthResult {
-        ok: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    },
+    /// Pairing succeeded and issued a long-lived authentication token.
+    PairAccepted { auth_token: String },
+    /// Pairing failed with a human-readable reason.
+    PairRejected { error: String },
+    /// Challenge-response authentication succeeded.
+    AuthAccepted,
+    /// Challenge-response authentication failed with a human-readable reason.
+    AuthRejected { error: String },
     /// Live status snapshot pushed to the Steam Deck for display in Decky QAM.
-    PcStatus {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        matched_game: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        discord_app_id: Option<DiscordAppId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        stub_path: Option<String>,
-        stub_running: bool,
-        #[serde(default)]
-        rpc_fallback_active: bool,
-        ipc_active_channels: u32,
-        detectable_db_count: usize,
-    },
+    PcStatus(PcStatusSnapshot),
     /// Reply to [`ClientMessage::Ping`].
     Pong,
 }
@@ -80,7 +62,11 @@ pub enum ServerMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::SteamAppId;
+    use crate::types::{
+        DiscordAppId,
+        PcPresenceState,
+        SteamAppId,
+    };
 
     #[test]
     fn round_trip_client_and_server_messages() {
@@ -99,17 +85,41 @@ mod tests {
         let back: ClientMessage = serde_json::from_slice(&json).expect("deserialize client msg");
         assert_eq!(back, msg);
 
-        let status = ServerMessage::PcStatus {
-            matched_game: Some("ELDEN RING".to_owned()),
-            discord_app_id: Some(DiscordAppId("12345".to_owned())),
-            stub_path: Some("/tmp/stubs/ELDEN RING/Game/eldenring.exe".to_owned()),
-            stub_running: true,
-            rpc_fallback_active: false,
-            ipc_active_channels: 1,
-            detectable_db_count: 15_000,
-        };
-        let json = serde_json::to_vec(&status).expect("serialize server msg");
-        let back: ServerMessage = serde_json::from_slice(&json).expect("deserialize server msg");
-        assert_eq!(back, status);
+        let messages = vec![
+            ServerMessage::PairAccepted {
+                auth_token: "abc123".to_owned(),
+            },
+            ServerMessage::PairRejected {
+                error: "invalid pairing PIN".to_owned(),
+            },
+            ServerMessage::AuthAccepted,
+            ServerMessage::AuthRejected {
+                error: "invalid authentication token".to_owned(),
+            },
+            ServerMessage::PcStatus(PcStatusSnapshot {
+                presence: PcPresenceState::Stub {
+                    game_name: "ELDEN RING".to_owned(),
+                    discord_app_id: Some(DiscordAppId("12345".to_owned())),
+                    stub_path: "/tmp/stubs/ELDEN RING/Game/eldenring.exe".to_owned(),
+                },
+                ipc_active_channels: 1,
+                detectable_db_count: 15_000,
+            }),
+            ServerMessage::PcStatus(PcStatusSnapshot {
+                presence: PcPresenceState::PausedForSdkIpc {
+                    game_name: "Esoteric Ebb".to_owned(),
+                    discord_app_id: DiscordAppId("1428172026623037490".to_owned()),
+                },
+                ipc_active_channels: 1,
+                detectable_db_count: 15_000,
+            }),
+            ServerMessage::Pong,
+        ];
+        for status in messages {
+            let json = serde_json::to_vec(&status).expect("serialize server msg");
+            let back: ServerMessage =
+                serde_json::from_slice(&json).expect("deserialize server msg");
+            assert_eq!(back, status);
+        }
     }
 }

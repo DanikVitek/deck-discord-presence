@@ -92,6 +92,93 @@ impl fmt::Display for OsKind {
     }
 }
 
+/// Current game-presence relay state reported by the PC daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum PcPresenceState {
+    /// No active game session is being relayed.
+    #[default]
+    Idle,
+    /// A Deck game is running, but no Discord catalog entry or custom mapping matched it.
+    Unmatched,
+    /// An idle `deck-discord-stub` process is running for OS process detection.
+    Stub {
+        game_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        discord_app_id: Option<DiscordAppId>,
+        stub_path: String,
+    },
+    /// Fallback `SET_ACTIVITY` Rich Presence is active over local Discord IPC.
+    RpcFallback {
+        game_name: String,
+        discord_app_id: DiscordAppId,
+    },
+    /// Fallback RPC is paused because the game opened its own Discord SDK IPC channel.
+    PausedForSdkIpc {
+        game_name: String,
+        discord_app_id: DiscordAppId,
+    },
+    /// A matching game was found, but launching the stub or fallback RPC failed.
+    LaunchFailed {
+        game_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        discord_app_id: Option<DiscordAppId>,
+    },
+}
+
+impl PcPresenceState {
+    /// Returns the matched Discord game name, if any.
+    #[must_use]
+    pub fn matched_game_name(&self) -> Option<&str> {
+        match self {
+            Self::Idle | Self::Unmatched => None,
+            Self::Stub { game_name, .. }
+            | Self::RpcFallback { game_name, .. }
+            | Self::PausedForSdkIpc { game_name, .. }
+            | Self::LaunchFailed { game_name, .. } => Some(game_name.as_str()),
+        }
+    }
+
+    /// Returns the matched Discord application ID, if any.
+    #[must_use]
+    pub const fn discord_app_id(&self) -> Option<&DiscordAppId> {
+        match self {
+            Self::Idle | Self::Unmatched => None,
+            Self::Stub { discord_app_id, .. } | Self::LaunchFailed { discord_app_id, .. } => {
+                discord_app_id.as_ref()
+            }
+            Self::RpcFallback { discord_app_id, .. }
+            | Self::PausedForSdkIpc { discord_app_id, .. } => Some(discord_app_id),
+        }
+    }
+
+    /// Returns `true` when either a stub process or fallback RPC activity is active.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        matches!(self, Self::Stub { .. } | Self::RpcFallback { .. })
+    }
+
+    /// Returns `true` when a stub process is currently active.
+    #[must_use]
+    pub const fn is_stub(&self) -> bool {
+        matches!(self, Self::Stub { .. })
+    }
+
+    /// Returns `true` when fallback `SET_ACTIVITY` RPC is currently active.
+    #[must_use]
+    pub const fn is_rpc_fallback(&self) -> bool {
+        matches!(self, Self::RpcFallback { .. })
+    }
+}
+
+/// Live status payload sent from the PC daemon to the Steam Deck.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PcStatusSnapshot {
+    pub presence: PcPresenceState,
+    pub ipc_active_channels: u32,
+    pub detectable_db_count: usize,
+}
+
 /// Metadata describing a game currently running on the Steam Deck.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameInfo {

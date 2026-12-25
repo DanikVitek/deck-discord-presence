@@ -97,7 +97,7 @@ export const SettingsSection: FC<SettingsSectionProps> = ({
       <PanelSectionRow>
         <ButtonItem
           layout="below"
-          description={`Cached entries on PC: ${state.pc_detectable_db_count}`}
+          description={`Cached entries on PC: ${state.pc_status?.detectable_db_count ?? 0}`}
           onClick={handleRefreshDb}
         >
           Refresh PC Discord DB

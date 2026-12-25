@@ -474,12 +474,7 @@ impl DaemonRuntime {
             return RpcOutbound::err(id, err.to_string());
         }
         self.state.update(|s| {
-            s.pc_matched_game = None;
-            s.pc_discord_app_id = None;
-            s.pc_stub_path = None;
-            s.pc_stub_running = false;
-            s.pc_rpc_fallback_active = false;
-            s.pc_ipc_active_channels = 0;
+            s.pc_status = None;
         });
         self.apply_config_change().await;
         self.state_reply(id)

@@ -15,6 +15,7 @@ use deck_discord_protocol::{
     GameInfo,
     OsKind,
     PROTOCOL_VERSION,
+    PcPresenceState,
     ServerMessage,
     auth,
     read_frame,
@@ -146,19 +147,13 @@ where
             match ctx.state.verify_pairing_pin(&pin) {
                 Ok(token) => {
                     info!(%peer, device = %device_name, "paired Steam Deck device");
-                    let reply = ServerMessage::PairResult {
-                        ok: true,
-                        auth_token: Some(token),
-                        error: None,
-                    };
+                    let reply = ServerMessage::PairAccepted { auth_token: token };
                     write_frame(writer, &Frame::server_message(&reply)?).await?;
                 }
                 Err(reason) => {
                     warn!(%peer, device = %device_name, reason, "pairing rejected");
-                    let reply = ServerMessage::PairResult {
-                        ok: false,
-                        auth_token: None,
-                        error: Some(reason.to_owned()),
+                    let reply = ServerMessage::PairRejected {
+                        error: reason.to_owned(),
                     };
                     write_frame(writer, &Frame::server_message(&reply)?).await?;
                 }
@@ -175,17 +170,13 @@ where
                 auth::verify_auth_hmac(&token, &nonce_hex, &response_hmac_hex).unwrap_or(false);
             if !valid {
                 warn!(%peer, device = %device_name, "rejected unauthenticated Deck connection");
-                let reply = ServerMessage::AuthResult {
-                    ok: false,
-                    error: Some("invalid authentication token".to_owned()),
+                let reply = ServerMessage::AuthRejected {
+                    error: "invalid authentication token".to_owned(),
                 };
                 write_frame(writer, &Frame::server_message(&reply)?).await?;
                 return Ok(None);
             }
-            let reply = ServerMessage::AuthResult {
-                ok: true,
-                error: None,
-            };
+            let reply = ServerMessage::AuthAccepted;
             write_frame(writer, &Frame::server_message(&reply)?).await?;
             Ok(Some(device_name))
         }
@@ -293,8 +284,18 @@ async fn handle_connection(
                             ipc_channels.insert(channel, tx);
                             ctx.rpc_presence.lock().await.pause_for_sdk_ipc().await;
                             ctx.state.update_snapshot(|s| {
-                                s.rpc_fallback_active = false;
-                                s.ipc_active_channels = u32::try_from(ipc_channels.len()).unwrap_or(u32::MAX);
+                                if let PcPresenceState::RpcFallback {
+                                    game_name,
+                                    discord_app_id,
+                                } = core::mem::take(&mut s.presence)
+                                {
+                                    s.presence = PcPresenceState::PausedForSdkIpc {
+                                        game_name,
+                                        discord_app_id,
+                                    };
+                                }
+                                s.ipc_active_channels =
+                                    u32::try_from(ipc_channels.len()).unwrap_or(u32::MAX);
                             });
                             push_status(&ctx, &out_tx).await;
                         } else {
@@ -354,11 +355,7 @@ async fn apply_active_game(
         db.resolve_game(game, OsKind::current(), &ctx.custom_mappings)
     };
 
-    let (matched_name, discord_app_id, stub_path, stub_running, rpc_fallback_active) = if let Some(
-        matched_game,
-    ) =
-        matched
-    {
+    let presence = if let Some(matched_game) = matched {
         if matched_game.relative_exe_path.is_some() {
             ctx.rpc_presence.lock().await.stop().await;
             let start_result = ctx
@@ -368,42 +365,43 @@ async fn apply_active_game(
                 .start_stub(&matched_game, game)
                 .await;
             match start_result {
-                Ok(path) => (
-                    Some(matched_game.name),
-                    matched_game.discord_app_id,
-                    Some(path.display().to_string()),
-                    true,
-                    false,
-                ),
+                Ok(path) => PcPresenceState::Stub {
+                    game_name: matched_game.name,
+                    discord_app_id: matched_game.discord_app_id,
+                    stub_path: path.display().to_string(),
+                },
                 Err(err) => {
                     warn!(error = %err, game = %matched_game.name, "failed to launch stub process");
-                    (
-                        Some(matched_game.name),
-                        matched_game.discord_app_id,
-                        None,
-                        false,
-                        false,
-                    )
+                    PcPresenceState::LaunchFailed {
+                        game_name: matched_game.name,
+                        discord_app_id: matched_game.discord_app_id,
+                    }
                 }
             }
-        } else if let Some(ref app_id) = matched_game.discord_app_id {
+        } else if let Some(app_id) = matched_game.discord_app_id {
             ctx.stub_manager.lock().await.stop_stub().await;
-            let rpc_active = if has_sdk_ipc {
+            if has_sdk_ipc {
                 ctx.rpc_presence.lock().await.pause_for_sdk_ipc().await;
-                false
+                PcPresenceState::PausedForSdkIpc {
+                    game_name: matched_game.name,
+                    discord_app_id: app_id,
+                }
             } else {
                 match ctx
                     .rpc_presence
                     .lock()
                     .await
                     .ensure_active(
-                        app_id,
+                        &app_id,
                         &matched_game.name,
                         ctx.discord_ipc_override.as_deref(),
                     )
                     .await
                 {
-                    Ok(()) => true,
+                    Ok(()) => PcPresenceState::RpcFallback {
+                        game_name: matched_game.name,
+                        discord_app_id: app_id,
+                    },
                     Err(err) => {
                         warn!(
                             error = %err,
@@ -411,35 +409,30 @@ async fn apply_active_game(
                             discord_app_id = %app_id,
                             "failed to start fallback Discord IPC activity"
                         );
-                        false
+                        PcPresenceState::LaunchFailed {
+                            game_name: matched_game.name,
+                            discord_app_id: Some(app_id),
+                        }
                     }
                 }
-            };
-            (
-                Some(matched_game.name),
-                matched_game.discord_app_id,
-                None,
-                false,
-                rpc_active,
-            )
+            }
         } else {
             ctx.stub_manager.lock().await.stop_stub().await;
             ctx.rpc_presence.lock().await.stop().await;
-            (Some(matched_game.name), None, None, false, false)
+            PcPresenceState::LaunchFailed {
+                game_name: matched_game.name,
+                discord_app_id: None,
+            }
         }
     } else {
         ctx.stub_manager.lock().await.stop_stub().await;
         ctx.rpc_presence.lock().await.stop().await;
-        (None, None, None, false, false)
+        PcPresenceState::Unmatched
     };
 
     ctx.state.update_snapshot(|s| {
         s.deck_game_name = Some(game.name.clone());
-        s.matched_game = matched_name;
-        s.discord_app_id = discord_app_id;
-        s.stub_path = stub_path;
-        s.stub_running = stub_running;
-        s.rpc_fallback_active = rpc_fallback_active;
+        s.presence = presence;
     });
     push_status(ctx, out_tx).await;
 }
@@ -449,11 +442,7 @@ async fn stop_active_game(ctx: &ServerContext, out_tx: &mpsc::Sender<Frame>) {
     ctx.rpc_presence.lock().await.stop().await;
     ctx.state.update_snapshot(|s| {
         s.deck_game_name = None;
-        s.matched_game = None;
-        s.discord_app_id = None;
-        s.stub_path = None;
-        s.stub_running = false;
-        s.rpc_fallback_active = false;
+        s.presence = PcPresenceState::Idle;
     });
     push_status(ctx, out_tx).await;
 }

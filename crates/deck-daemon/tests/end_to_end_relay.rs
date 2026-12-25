@@ -207,7 +207,12 @@ async fn end_to_end_pairing_stub_and_ipc_relay() {
 
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if rx.borrow().pc_stub_running {
+            if rx
+                .borrow()
+                .pc_status
+                .as_ref()
+                .is_some_and(|st| st.presence.is_stub())
+            {
                 break;
             }
             rx.changed().await.expect("state watch open");
@@ -216,7 +221,11 @@ async fn end_to_end_pairing_stub_and_ipc_relay() {
     .await
     .expect("pc stub started");
     assert_eq!(
-        deck_state.snapshot().pc_matched_game.as_deref(),
+        deck_state
+            .snapshot()
+            .pc_status
+            .as_ref()
+            .and_then(|st| st.presence.matched_game_name()),
         Some("Test Quest Game")
     );
 
@@ -250,7 +259,12 @@ async fn end_to_end_pairing_stub_and_ipc_relay() {
         .expect("send stop");
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if !rx.borrow().pc_stub_running {
+            if !rx
+                .borrow()
+                .pc_status
+                .as_ref()
+                .is_some_and(|st| st.presence.is_stub())
+            {
                 break;
             }
             rx.changed().await.expect("state watch open");
@@ -442,7 +456,12 @@ async fn end_to_end_rpc_fallback_for_empty_executables() {
 
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if rx.borrow().pc_rpc_fallback_active {
+            if rx
+                .borrow()
+                .pc_status
+                .as_ref()
+                .is_some_and(|st| st.presence.is_rpc_fallback())
+            {
                 break;
             }
             rx.changed().await.expect("state watch open");
@@ -451,8 +470,9 @@ async fn end_to_end_rpc_fallback_for_empty_executables() {
     .await
     .expect("pc rpc fallback started");
     let snap = deck_state.snapshot();
-    assert!(!snap.pc_stub_running);
-    assert_eq!(snap.pc_matched_game.as_deref(), Some("Esoteric Ebb"));
+    let status = snap.pc_status.as_ref().expect("pc status");
+    assert!(!status.presence.is_stub());
+    assert_eq!(status.presence.matched_game_name(), Some("Esoteric Ebb"));
 
     to_lan_tx
         .send(Frame::client_message(&ClientMessage::GameStopped).expect("encode stop"))
@@ -460,7 +480,12 @@ async fn end_to_end_rpc_fallback_for_empty_executables() {
         .expect("send stop");
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if !rx.borrow().pc_rpc_fallback_active {
+            if !rx
+                .borrow()
+                .pc_status
+                .as_ref()
+                .is_some_and(|st| st.presence.is_rpc_fallback())
+            {
                 break;
             }
             rx.changed().await.expect("state watch open");
@@ -619,9 +644,13 @@ async fn lan_connection_loop_transitions_across_desired_states() {
     };
     let start = Frame::client_message(&ClientMessage::GameStarted(game)).expect("encode start");
     to_lan_tx.send(start).await.expect("send start");
-    wait_for_watch(&mut deck_rx, |s| s.pc_stub_running, "stub active")
-        .await
-        .expect("stub active");
+    wait_for_watch(
+        &mut deck_rx,
+        |s| s.pc_status.as_ref().is_some_and(|st| st.presence.is_stub()),
+        "stub active",
+    )
+    .await
+    .expect("stub active");
 
     lan_tx
         .send(LanDesiredState::Disabled)
@@ -631,15 +660,13 @@ async fn lan_connection_loop_transitions_across_desired_states() {
         .expect("deck disabled");
     wait_for_watch(
         &mut pc_rx,
-        |s| !s.deck_connected && !s.stub_running,
+        |s| !s.deck_connected && !s.presence.is_stub(),
         "pc stop",
     )
     .await
     .expect("pc stopped");
     let snap = deck_state.snapshot();
-    assert!(!snap.pc_stub_running && !snap.pc_rpc_fallback_active);
-    assert_eq!(snap.pc_ipc_active_channels, 0);
-    assert!(snap.pc_matched_game.is_none());
+    assert!(snap.pc_status.is_none());
 
     lan_tx.send(connect_state).expect("reconnect");
     wait_for_deck_state(&mut deck_rx, ConnectionState::Connected)

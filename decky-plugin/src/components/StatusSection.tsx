@@ -35,13 +35,42 @@ export const StatusSection: FC<StatusSectionProps> = ({ state }) => {
     ? `${state.active_game.name} ${state.active_game.is_proton ? "[Proton]" : "[Native]"}`
     : "Idle";
 
-  const activityLabel = state.pc_stub_running
-    ? `${state.pc_matched_game ?? "Running"} (Stub)`
-    : state.pc_rpc_fallback_active
-      ? `${state.pc_matched_game ?? "Running"} (RPC)`
-      : state.active_game
-        ? "Unmatched"
-        : "Idle";
+  const pcStatus = state.pc_status;
+  const presence = pcStatus?.presence;
+
+  let activityLabel = "Idle";
+  let discordAppId: string | undefined;
+  if (presence) {
+    switch (presence.mode) {
+      case "idle":
+        activityLabel =
+          state.active_game && !state.config.stub_relay_enabled
+            ? "Stub Relay Disabled"
+            : "Idle";
+        break;
+      case "unmatched":
+        activityLabel = "Unmatched";
+        break;
+      case "stub":
+        activityLabel = `${presence.game_name} (Stub)`;
+        discordAppId = presence.discord_app_id;
+        break;
+      case "rpc_fallback":
+        activityLabel = `${presence.game_name} (RPC)`;
+        discordAppId = presence.discord_app_id;
+        break;
+      case "paused_for_sdk_ipc":
+        activityLabel = `${presence.game_name} (SDK IPC)`;
+        discordAppId = presence.discord_app_id;
+        break;
+      case "launch_failed":
+        activityLabel = `${presence.game_name} (Launch Failed)`;
+        discordAppId = presence.discord_app_id;
+        break;
+    }
+  } else if (state.active_game) {
+    activityLabel = state.config.stub_relay_enabled ? "Waiting for PC" : "Stub Relay Disabled";
+  }
 
   return (
     <PanelSection title="Relay Status">
@@ -63,11 +92,7 @@ export const StatusSection: FC<StatusSectionProps> = ({ state }) => {
       <PanelSectionRow>
         <Field
           label="Discord Activity"
-          description={
-            state.pc_discord_app_id
-              ? `App ID: ${state.pc_discord_app_id}`
-              : undefined
-          }
+          description={discordAppId ? `App ID: ${discordAppId}` : undefined}
         >
           {activityLabel}
         </Field>
@@ -77,7 +102,7 @@ export const StatusSection: FC<StatusSectionProps> = ({ state }) => {
           label="SDK IPC Tunnel"
           description={state.ipc_socket_path ?? "Socket inactive"}
         >
-          {state.pc_ipc_active_channels} active / {state.local_ipc_clients} local
+          {pcStatus?.ipc_active_channels ?? 0} active / {state.local_ipc_clients} local
         </Field>
       </PanelSectionRow>
       {state.last_error && (

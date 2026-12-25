@@ -3,8 +3,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use deck_discord_protocol::{
-    DiscordAppId,
     OsKind,
+    PcPresenceState,
+    PcStatusSnapshot,
     ServerMessage,
     auth,
 };
@@ -31,20 +32,12 @@ pub struct DaemonIdentity {
 
 /// Snapshot of daemon state shared with the system tray, control socket, and Deck.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent status flags serialized for tray, CLI, and Deck protocol snapshots"
-)]
 pub struct StatusSnapshot {
     pub pc_hostname: String,
     pub deck_connected: bool,
     pub deck_name: Option<String>,
     pub deck_game_name: Option<String>,
-    pub matched_game: Option<String>,
-    pub discord_app_id: Option<DiscordAppId>,
-    pub stub_path: Option<String>,
-    pub stub_running: bool,
-    pub rpc_fallback_active: bool,
+    pub presence: PcPresenceState,
     pub ipc_active_channels: u32,
     pub detectable_db_count: usize,
     pub pairing_pin: Option<String>,
@@ -53,18 +46,20 @@ pub struct StatusSnapshot {
 }
 
 impl StatusSnapshot {
-    /// Converts this PC snapshot into the wire [`ServerMessage::PcStatus`] payload.
+    /// Converts this PC snapshot into the wire [`PcStatusSnapshot`] payload.
     #[must_use]
-    pub fn to_server_status(&self) -> ServerMessage {
-        ServerMessage::PcStatus {
-            matched_game: self.matched_game.clone(),
-            discord_app_id: self.discord_app_id.clone(),
-            stub_path: self.stub_path.clone(),
-            stub_running: self.stub_running,
-            rpc_fallback_active: self.rpc_fallback_active,
+    pub fn to_pc_status(&self) -> PcStatusSnapshot {
+        PcStatusSnapshot {
+            presence: self.presence.clone(),
             ipc_active_channels: self.ipc_active_channels,
             detectable_db_count: self.detectable_db_count,
         }
+    }
+
+    /// Converts this PC snapshot into the wire [`ServerMessage::PcStatus`] payload.
+    #[must_use]
+    pub fn to_server_status(&self) -> ServerMessage {
+        ServerMessage::PcStatus(self.to_pc_status())
     }
 }
 
@@ -196,11 +191,7 @@ impl DaemonState {
             inner.snapshot.deck_connected = false;
             inner.snapshot.deck_name = None;
             inner.snapshot.deck_game_name = None;
-            inner.snapshot.matched_game = None;
-            inner.snapshot.discord_app_id = None;
-            inner.snapshot.stub_path = None;
-            inner.snapshot.stub_running = false;
-            inner.snapshot.rpc_fallback_active = false;
+            inner.snapshot.presence = PcPresenceState::Idle;
             inner.snapshot.ipc_active_channels = 0;
             Self::sync_pairing_fields(&mut inner);
             inner.snapshot.clone()

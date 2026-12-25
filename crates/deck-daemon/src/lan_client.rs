@@ -174,21 +174,12 @@ pub async fn pair_with_pc(
     write_frame(&mut writer, &Frame::client_message(&req)?).await?;
 
     match read_server_control(&mut reader, "PairResult").await? {
-        ServerMessage::PairResult {
-            ok: true,
-            auth_token: Some(auth_token),
-            ..
-        } => Ok(PairSuccess {
+        ServerMessage::PairAccepted { auth_token } => Ok(PairSuccess {
             pc_hostname,
             pc_os,
             auth_token,
         }),
-        ServerMessage::PairResult { error, .. } => {
-            bail!(
-                "{}",
-                error.unwrap_or_else(|| "pairing rejected by PC".to_owned())
-            )
-        }
+        ServerMessage::PairRejected { error } => bail!("{error}"),
         _ => bail!("unexpected reply to PairRequest"),
     }
 }
@@ -295,12 +286,7 @@ fn reset_disconnected_state(
     state.update(|s| {
         s.connection_state = connection_state;
         s.last_error = last_error;
-        s.pc_matched_game = None;
-        s.pc_discord_app_id = None;
-        s.pc_stub_path = None;
-        s.pc_stub_running = false;
-        s.pc_rpc_fallback_active = false;
-        s.pc_ipc_active_channels = 0;
+        s.pc_status = None;
     });
 }
 
@@ -352,13 +338,8 @@ async fn connect_and_authenticate(
     write_frame(&mut writer, &Frame::client_message(&auth_msg)?).await?;
 
     match read_server_control(&mut reader, "AuthResult").await? {
-        ServerMessage::AuthResult { ok: true, .. } => {}
-        ServerMessage::AuthResult { error, .. } => {
-            bail!(
-                "{}",
-                error.unwrap_or_else(|| "authentication rejected".to_owned())
-            );
-        }
+        ServerMessage::AuthAccepted => {}
+        ServerMessage::AuthRejected { error } => bail!("{error}"),
         _ => bail!("unexpected reply to AuthResponse"),
     }
 
