@@ -41,10 +41,10 @@ use crate::server::{
 use crate::state::DaemonState;
 use crate::stub_manager::StubManager;
 use crate::tray::{
+    self,
     TrayAction,
     format_pin,
     send_pin_notification,
-    spawn_tray,
 };
 
 struct BackgroundServices {
@@ -288,8 +288,20 @@ pub async fn run_daemon(
     let (tray_tx, mut tray_rx) = mpsc::channel::<TrayAction>(16);
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlAction>(16);
 
-    if config.enable_tray && !no_tray {
-        spawn_tray(Arc::clone(&state), tray_tx, shutdown.child_token()).await;
+    if config.enable_tray
+        && !no_tray
+        && let Err(err) = cfg_select! {
+            target_os = "linux" => {
+                tray::linux::spawn(Arc::clone(&state), tray_tx, shutdown.child_token()).await
+            }
+            target_os = "windows" => tray::windows::spawn(&state, tray_tx, shutdown.child_token()),
+            _ => {{
+                let _ = (&tray_tx, &shutdown);
+                Ok(())
+            }}
+        }
+    {
+        warn!(error = %err, "system tray unavailable; continuing headless");
     }
 
     let services = spawn_background_services(

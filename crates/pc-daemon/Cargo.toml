@@ -35,6 +35,7 @@ zbus.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 reqwest = { workspace = true, features = ["native-tls"] }
+subtle.workspace = true
 tray-icon.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 

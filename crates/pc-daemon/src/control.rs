@@ -5,6 +5,7 @@ use std::sync::Arc;
 use anyhow::{
     Context,
     Result,
+    bail,
 };
 use serde::{
     Deserialize,
@@ -12,6 +13,7 @@ use serde::{
 };
 use tokio::io::{
     AsyncBufReadExt,
+    AsyncReadExt,
     AsyncWriteExt,
     BufReader,
 };
@@ -27,12 +29,27 @@ use crate::state::{
     StatusSnapshot,
 };
 
+const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONTROL_LINE_LEN: u64 = 16 * 1024;
+
 cfg_select! {
     unix => {
         const CONTROL_SOCK_NAME: &str = "pc-control.sock";
     }
     windows => {
         const CONTROL_PORT_FILE: &str = "pc-control.port";
+
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        struct ControlEndpointInfo {
+            port: u16,
+            secret: String,
+        }
+
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        struct AuthenticatedControlCommand {
+            secret: String,
+            command: ControlCommand,
+        }
     }
     _ => {}
 }
@@ -103,62 +120,70 @@ pub async fn send_command(runtime_dir: &Path, cmd: &ControlCommand) -> Result<Co
         }
         windows => {
             let port_path = runtime_dir.join(CONTROL_PORT_FILE);
-            let port_str = tokio::fs::read_to_string(&port_path)
+            let raw = tokio::fs::read_to_string(&port_path)
                 .await
                 .with_context(|| "no running deck-discord-pc daemon found")?;
-            let port: u16 = port_str
-                .trim()
-                .parse()
+            let info: ControlEndpointInfo = serde_json::from_str(&raw)
                 .with_context(|| format!("invalid {CONTROL_PORT_FILE} file"))?;
-            let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            let stream = tokio::net::TcpStream::connect(("127.0.0.1", info.port))
                 .await
                 .context("failed connecting to running deck-discord-pc control port")?;
-            exchange_json_line(stream, cmd).await
+            let wrapped = AuthenticatedControlCommand {
+                secret: info.secret,
+                command: cmd.clone(),
+            };
+            exchange_json_line(stream, &wrapped).await
         }
         _ => {
             let _ = (runtime_dir, cmd);
-            anyhow::bail!("control socket not supported on this platform")
+            bail!("control socket not supported on this platform")
         }
     }
 }
 
-async fn exchange_json_line<S>(stream: S, cmd: &ControlCommand) -> Result<ControlReply>
+async fn read_bounded_line<R>(reader: R) -> Result<String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut limited = reader.take(MAX_CONTROL_LINE_LEN + 1);
+    let mut buf_reader = BufReader::new(&mut limited);
+    let mut line = String::new();
+    let n = tokio::time::timeout(CONTROL_IO_TIMEOUT, buf_reader.read_line(&mut line))
+        .await
+        .context("control line read timed out")??;
+    if n as u64 > MAX_CONTROL_LINE_LEN {
+        bail!("control message exceeds {MAX_CONTROL_LINE_LEN} bytes");
+    }
+    Ok(line)
+}
+
+async fn exchange_json_line<S, T>(stream: S, payload_msg: &T) -> Result<ControlReply>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    T: Serialize,
 {
     let (reader, mut writer) = tokio::io::split(stream);
-    let mut payload = serde_json::to_vec(cmd)?;
+    let mut payload = serde_json::to_vec(payload_msg)?;
     payload.push(b'\n');
     writer.write_all(&payload).await?;
     writer.flush().await?;
 
-    let mut line = String::new();
-    let mut buf_reader = BufReader::new(reader);
-    let _ = buf_reader.read_line(&mut line).await?;
+    let line = read_bounded_line(reader).await?;
     let reply: ControlReply =
         serde_json::from_str(line.trim()).context("invalid reply from daemon control socket")?;
     Ok(reply)
 }
 
-async fn handle_client<S>(
-    stream: S,
-    state: Arc<DaemonState>,
-    actions_tx: mpsc::Sender<ControlAction>,
-) where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let (reader, mut writer) = tokio::io::split(stream);
-    let mut line = String::new();
-    let mut buf_reader = BufReader::new(reader);
-    if buf_reader.read_line(&mut line).await.is_err() || line.trim().is_empty() {
-        return;
-    }
-
-    let reply = match serde_json::from_str::<ControlCommand>(line.trim()) {
-        Ok(ControlCommand::Status) => ControlReply::Status {
+async fn execute_command(
+    cmd: ControlCommand,
+    state: &DaemonState,
+    actions_tx: &mpsc::Sender<ControlAction>,
+) -> ControlReply {
+    match cmd {
+        ControlCommand::Status => ControlReply::Status {
             snapshot: state.snapshot(),
         },
-        Ok(ControlCommand::Pair { minutes }) => {
+        ControlCommand::Pair { minutes } => {
             let clamped = minutes.clamp(1, 30);
             let pin = state.open_pairing_window(Duration::from_secs(clamped * 60));
             let _ = actions_tx
@@ -172,7 +197,7 @@ async fn handle_client<S>(
                 minutes: clamped,
             }
         }
-        Ok(ControlCommand::RefreshDb) => {
+        ControlCommand::RefreshDb => {
             let (tx, rx) = tokio::sync::oneshot::channel();
             if actions_tx
                 .send(ControlAction::RefreshDb { reply: tx })
@@ -194,16 +219,78 @@ async fn handle_client<S>(
                 }
             }
         }
-        Err(err) => ControlReply::Error {
-            message: format!("invalid control command: {err}"),
-        },
-    };
+    }
+}
 
-    if let Ok(mut encoded) = serde_json::to_vec(&reply) {
+async fn send_reply<W>(mut writer: W, reply: &ControlReply)
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    if let Ok(mut encoded) = serde_json::to_vec(reply) {
         encoded.push(b'\n');
         let _ = writer.write_all(&encoded).await;
         let _ = writer.flush().await;
     }
+}
+
+#[cfg(unix)]
+async fn handle_client(
+    stream: tokio::net::UnixStream,
+    state: Arc<DaemonState>,
+    actions_tx: mpsc::Sender<ControlAction>,
+) {
+    let (reader, writer) = tokio::io::split(stream);
+    let Ok(line) = read_bounded_line(reader).await else {
+        return;
+    };
+    if line.trim().is_empty() {
+        return;
+    }
+    let reply = match serde_json::from_str::<ControlCommand>(line.trim()) {
+        Ok(cmd) => execute_command(cmd, &state, &actions_tx).await,
+        Err(err) => ControlReply::Error {
+            message: format!("invalid control command: {err}"),
+        },
+    };
+    send_reply(writer, &reply).await;
+}
+
+#[cfg(windows)]
+async fn handle_windows_client(
+    stream: tokio::net::TcpStream,
+    expected_secret: Arc<str>,
+    state: Arc<DaemonState>,
+    actions_tx: mpsc::Sender<ControlAction>,
+) {
+    use subtle::ConstantTimeEq;
+
+    let (reader, writer) = tokio::io::split(stream);
+    let Ok(line) = read_bounded_line(reader).await else {
+        return;
+    };
+    if line.trim().is_empty() {
+        return;
+    }
+    let reply = match serde_json::from_str::<AuthenticatedControlCommand>(line.trim()) {
+        Ok(wrapped) => {
+            let ok = wrapped
+                .secret
+                .as_bytes()
+                .ct_eq(expected_secret.as_bytes())
+                .into();
+            if ok {
+                execute_command(wrapped.command, &state, &actions_tx).await
+            } else {
+                ControlReply::Error {
+                    message: "unauthorized control request".to_owned(),
+                }
+            }
+        }
+        Err(err) => ControlReply::Error {
+            message: format!("invalid control command: {err}"),
+        },
+    };
+    send_reply(writer, &reply).await;
 }
 
 #[cfg(unix)]
@@ -258,8 +345,17 @@ async fn run_windows_control_server(
     tokio::fs::create_dir_all(runtime_dir).await?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
+    let secret = deck_discord_protocol::auth::generate_token_hex();
+    let info = ControlEndpointInfo {
+        port,
+        secret: secret.clone(),
+    };
     let port_path = runtime_dir.join(CONTROL_PORT_FILE);
-    tokio::fs::write(&port_path, port.to_string()).await?;
+    let encoded = serde_json::to_vec(&info)?;
+    deck_discord_protocol::fs::write_private_file(&port_path, &encoded)
+        .await
+        .with_context(|| format!("failed to write {}", port_path.display()))?;
+    let secret_arc: Arc<str> = Arc::from(secret);
     debug!(port, "PC local control endpoint listening");
 
     loop {
@@ -271,9 +367,10 @@ async fn run_windows_control_server(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _)) => {
+                        let sec = Arc::clone(&secret_arc);
                         let st = Arc::clone(&state);
                         let tx = actions_tx.clone();
-                        tokio::spawn(handle_client(stream, st, tx));
+                        tokio::spawn(handle_windows_client(stream, sec, st, tx));
                     },
                     Err(err) => {
                         warn!(error = %err, "control TCP accept error");

@@ -3,27 +3,21 @@
 pub mod icon;
 cfg_select! {
     target_os = "linux" => {
-        mod linux;
+        pub mod linux;
     }
     target_os = "windows" => {
-        mod windows;
+        pub mod windows;
     }
     _ => {}
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 use core::time::Duration;
-use std::sync::Arc;
 
 use deck_discord_protocol::PcPresenceState;
-use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-use crate::state::{
-    DaemonState,
-    StatusSnapshot,
-};
+use crate::state::StatusSnapshot;
 use crate::tray::icon::TrayIconKind;
 
 /// Actions emitted by the system tray menu to the daemon main loop.
@@ -150,31 +144,6 @@ pub async fn send_pin_notification(pin: &str, minutes: u64) {
                 warn!(error = %err, "desktop notification task failed");
             }
         },
-    }
-}
-
-/// Spawns the platform system tray icon if supported and a desktop session is available.
-///
-/// Failures (e.g., running headless over SSH) are logged as warnings and never abort the daemon.
-pub async fn spawn_tray(
-    state: Arc<DaemonState>,
-    actions_tx: mpsc::Sender<TrayAction>,
-    shutdown: CancellationToken,
-) {
-    cfg_select! {
-        target_os = "linux" => {
-            if let Err(err) = linux::spawn(state, actions_tx, shutdown).await {
-                warn!(error = %err, "system tray unavailable; continuing headless");
-            }
-        }
-        target_os = "windows" => {
-            if let Err(err) = windows::spawn(&state, actions_tx, shutdown) {
-                warn!(error = %err, "system tray unavailable; continuing headless");
-            }
-        }
-        _ => {
-            let _ = (state, actions_tx, shutdown);
-        }
     }
 }
 

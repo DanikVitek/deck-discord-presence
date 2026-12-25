@@ -341,7 +341,14 @@ async fn connect_and_set_activity(
     impl AsyncRead + Unpin + Send + 'static,
     impl AsyncWrite + Unpin + Send + 'static,
 )> {
-    let ipc = LocalDiscordIpc::connect(discord_ipc_override).await?;
+    let ipc = cfg_select! {
+        unix => LocalDiscordIpc::connect_unix(discord_ipc_override).await?,
+        windows => LocalDiscordIpc::connect_windows(discord_ipc_override)?,
+        _ => {{
+            let _ = discord_ipc_override;
+            bail!("local Discord IPC is not supported on this operating system");
+        }}
+    };
     let (mut reader, mut writer) = ipc.into_split();
 
     let handshake_payload = serde_json::to_vec(&json!({

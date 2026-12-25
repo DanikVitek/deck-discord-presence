@@ -576,40 +576,49 @@ impl SessionState {
             )
         };
 
-        if let Some(tx) = spawn_ipc_bridge(
-            channel,
-            self.ctx.discord_ipc_override.clone(),
-            out_tx.clone(),
-            ipc_closed_tx,
-            child_cancel,
-        )
-        .await
-        {
-            let count = {
-                let Some(ref mut conn) = self.active_conn else {
-                    return;
-                };
-                conn.ipc_channels.insert(channel, tx);
-                u32::try_from(conn.ipc_channels.len()).unwrap_or(u32::MAX)
+        let override_path = self.ctx.discord_ipc_override.as_deref();
+        let connect_res = cfg_select! {
+            unix => LocalDiscordIpc::connect_unix(override_path).await,
+            windows => LocalDiscordIpc::connect_windows(override_path),
+            _ => {{
+                let _ = override_path;
+                Err(anyhow::anyhow!(
+                    "local Discord IPC is not supported on this operating system"
+                ))
+            }}
+        };
+        let ipc = match connect_res {
+            Ok(conn) => conn,
+            Err(err) => {
+                warn!(%channel, error = %err, "Discord IPC connect failed");
+                let _ = out_tx.try_send(Frame::IpcClose(channel));
+                return;
+            }
+        };
+
+        let tx = spawn_ipc_bridge(channel, ipc, out_tx, ipc_closed_tx, child_cancel);
+        let count = {
+            let Some(ref mut conn) = self.active_conn else {
+                return;
             };
-            self.rpc_presence.pause_for_sdk_ipc().await;
-            self.ctx.state.update_deck_session(|s| {
-                if let PcPresenceState::RpcFallback {
+            conn.ipc_channels.insert(channel, tx);
+            u32::try_from(conn.ipc_channels.len()).unwrap_or(u32::MAX)
+        };
+        self.rpc_presence.pause_for_sdk_ipc().await;
+        self.ctx.state.update_deck_session(|s| {
+            if let PcPresenceState::RpcFallback {
+                game_name,
+                discord_app_id,
+            } = core::mem::take(&mut s.presence)
+            {
+                s.presence = PcPresenceState::PausedForSdkIpc {
                     game_name,
                     discord_app_id,
-                } = core::mem::take(&mut s.presence)
-                {
-                    s.presence = PcPresenceState::PausedForSdkIpc {
-                        game_name,
-                        discord_app_id,
-                    };
-                }
-                s.ipc_active_channels = count;
-            });
-            self.push_status_if_changed(false);
-        } else {
-            let _ = out_tx.try_send(Frame::IpcClose(channel));
-        }
+                };
+            }
+            s.ipc_active_channels = count;
+        });
+        self.push_status_if_changed(false);
     }
 
     async fn handle_ipc_data(&mut self, channel: ChannelId, payload: Vec<u8>) {
@@ -738,21 +747,13 @@ async fn run_session_loop(
     session.ctx.state.clear_deck_session();
 }
 
-async fn spawn_ipc_bridge(
+fn spawn_ipc_bridge(
     channel: ChannelId,
-    discord_ipc_override: Option<PathBuf>,
+    ipc: LocalDiscordIpc,
     out_tx: mpsc::Sender<Frame>,
     ipc_closed_tx: mpsc::Sender<ChannelId>,
     shutdown: CancellationToken,
-) -> Option<mpsc::Sender<Vec<u8>>> {
-    let ipc = match LocalDiscordIpc::connect(discord_ipc_override.as_deref()).await {
-        Ok(conn) => conn,
-        Err(err) => {
-            warn!(%channel, error = %err, "Discord IPC connect failed");
-            return None;
-        }
-    };
-
+) -> mpsc::Sender<Vec<u8>> {
     let (mut ipc_read, mut ipc_write) = ipc.into_split();
     let (to_ipc_tx, mut to_ipc_rx) = mpsc::channel::<Vec<u8>>(64);
 
@@ -792,5 +793,5 @@ async fn spawn_ipc_bridge(
         let _ = ipc_closed_tx.try_send(channel);
     });
 
-    Some(to_ipc_tx)
+    to_ipc_tx
 }
