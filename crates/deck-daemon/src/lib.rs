@@ -12,6 +12,7 @@ pub mod ipc_listener;
 pub mod lan_client;
 pub mod proc_watcher;
 pub mod proton_bridge;
+pub mod runtime;
 pub mod state;
 pub mod steam;
 

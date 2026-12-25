@@ -1,3 +1,4 @@
+use core::time::Duration;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{
     Path,
@@ -6,16 +7,37 @@ use std::path::{
 use std::process::Stdio;
 
 use anyhow::Result;
+use deck_discord_protocol::fs::is_file_async;
 use tokio::process::{
     Child,
     Command,
 };
 use tracing::{
+    debug,
     info,
     warn,
 };
 
 use crate::proc_watcher::DetectedProcess;
+
+const CONTAINER_FAST_EXIT_WINDOW: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Default)]
+enum BridgeState {
+    #[default]
+    Idle,
+    ContainerRunning {
+        game_pid: u32,
+        child: Child,
+    },
+    PrefixRunning {
+        game_pid: u32,
+        child: Child,
+    },
+    Failed {
+        game_pid: u32,
+    },
+}
 
 /// Manages launching `deck-discord-pipe-bridge.exe` into running Proton prefixes
 /// and maintaining the optional per-game Steam launch wrapper script.
@@ -23,8 +45,7 @@ use crate::proc_watcher::DetectedProcess;
 pub struct ProtonBridgeManager {
     bridge_exe: Option<PathBuf>,
     helper_script_path: PathBuf,
-    active_pid: Option<u32>,
-    active_child: Option<Child>,
+    state: BridgeState,
 }
 
 impl ProtonBridgeManager {
@@ -41,8 +62,7 @@ impl ProtonBridgeManager {
         Self {
             bridge_exe,
             helper_script_path,
-            active_pid: None,
-            active_child: None,
+            state: BridgeState::Idle,
         }
     }
 
@@ -81,61 +101,131 @@ impl ProtonBridgeManager {
             self.stop().await;
             return;
         }
-        if self.active_pid == Some(detected.pid) {
-            if let Some(child) = self.active_child.as_mut()
-                && !matches!(child.try_wait(), Ok(None))
-            {
+
+        let fallback_from_container = match self.state {
+            BridgeState::ContainerRunning {
+                game_pid,
+                ref mut child,
+            } if game_pid == detected.pid => {
+                if matches!(child.try_wait(), Ok(None)) {
+                    return;
+                }
+                debug!(
+                    game = %detected.game.name,
+                    game_pid = detected.pid,
+                    "Proton container bridge exited; falling back to runinprefix"
+                );
                 let _ = child.wait().await;
-                self.active_child = None;
+                true
             }
-            return;
+            BridgeState::PrefixRunning {
+                game_pid,
+                ref mut child,
+            } if game_pid == detected.pid => {
+                if matches!(child.try_wait(), Ok(None)) {
+                    return;
+                }
+                let _ = child.wait().await;
+                self.state = BridgeState::Failed { game_pid };
+                return;
+            }
+            BridgeState::Failed { game_pid } if game_pid == detected.pid => return,
+            _ => false,
+        };
+
+        if !fallback_from_container {
+            self.stop().await;
         }
-
-        self.stop().await;
-
         let Some(bridge_exe) = self.bridge_exe.as_deref() else {
             return;
         };
-        let spawned = match try_spawn_in_container(detected, bridge_exe, bridge_port).await {
-            Ok(child) => Ok(child),
-            Err(_) => try_spawn_runinprefix(detected, bridge_exe, bridge_port).await,
+        self.state = if fallback_from_container {
+            spawn_runinprefix_state(detected, bridge_exe, bridge_port).await
+        } else {
+            spawn_for_game(detected, bridge_exe, bridge_port).await
         };
-
-        match spawned {
-            Ok(child) => {
-                info!(
-                    game = %detected.game.name,
-                    game_pid = detected.pid,
-                    bridge_pid = child.id().unwrap_or(0),
-                    "launched Proton Discord pipe bridge"
-                );
-                self.active_pid = Some(detected.pid);
-                self.active_child = Some(child);
-            }
-            Err(err) => {
-                warn!(
-                    game = %detected.game.name,
-                    error = %err,
-                    "could not auto-inject Proton pipe bridge; use the optional launch option if this game uses Discord SDK"
-                );
-                self.active_pid = Some(detected.pid);
-            }
-        }
     }
 
     /// Stops any active pipe-bridge subprocess.
     pub async fn stop(&mut self) {
-        self.active_pid = None;
-        if let Some(mut child) = self.active_child.take() {
-            let _ = child.kill().await;
+        match core::mem::take(&mut self.state) {
+            BridgeState::ContainerRunning { mut child, .. }
+            | BridgeState::PrefixRunning { mut child, .. } => {
+                let _ = child.kill().await;
+            }
+            BridgeState::Idle | BridgeState::Failed { .. } => {}
         }
     }
 }
 
-async fn is_file_async(path: &Path) -> bool {
-    tokio::fs::metadata(path)
-        .await
-        .is_ok_and(|meta| meta.is_file())
+async fn spawn_for_game(
+    detected: &DetectedProcess,
+    bridge_exe: &Path,
+    bridge_port: u16,
+) -> BridgeState {
+    if let Ok(mut child) = try_spawn_in_container(detected, bridge_exe, bridge_port).await {
+        match tokio::time::timeout(CONTAINER_FAST_EXIT_WINDOW, child.wait()).await {
+            Err(_) => {
+                info!(
+                    game = %detected.game.name,
+                    game_pid = detected.pid,
+                    bridge_pid = child.id().unwrap_or(0),
+                    "launched Proton Discord pipe bridge in container"
+                );
+                return BridgeState::ContainerRunning {
+                    game_pid: detected.pid,
+                    child,
+                };
+            }
+            Ok(Ok(status)) => {
+                debug!(
+                    game = %detected.game.name,
+                    %status,
+                    "steam-runtime-launch-client exited immediately; falling back to runinprefix"
+                );
+            }
+            Ok(Err(err)) => {
+                debug!(
+                    game = %detected.game.name,
+                    error = %err,
+                    "failed waiting on container bridge; falling back to runinprefix"
+                );
+            }
+        }
+    }
+
+    spawn_runinprefix_state(detected, bridge_exe, bridge_port).await
+}
+
+async fn spawn_runinprefix_state(
+    detected: &DetectedProcess,
+    bridge_exe: &Path,
+    bridge_port: u16,
+) -> BridgeState {
+    match try_spawn_runinprefix(detected, bridge_exe, bridge_port).await {
+        Ok(child) => {
+            info!(
+                game = %detected.game.name,
+                game_pid = detected.pid,
+                bridge_pid = child.id().unwrap_or(0),
+                "launched Proton Discord pipe bridge via runinprefix"
+            );
+            BridgeState::PrefixRunning {
+                game_pid: detected.pid,
+                child,
+            }
+        }
+        Err(err) => {
+            warn!(
+                game = %detected.game.name,
+                error = %err,
+                "could not auto-inject Proton pipe bridge; use the optional launch option if this game uses Discord SDK"
+            );
+            BridgeState::Failed {
+                game_pid: detected.pid,
+            }
+        }
+    }
 }
 
 async fn locate_bridge_exe(plugin_dir: Option<&Path>) -> Option<PathBuf> {

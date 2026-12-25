@@ -1,3 +1,4 @@
+use core::cmp::Reverse;
 use core::time::Duration;
 use std::fs;
 use std::path::{
@@ -10,7 +11,6 @@ use deck_discord_protocol::{
     GameInfo,
     SteamAppId,
 };
-use hashbrown::HashMap;
 use tokio::sync::{
     mpsc,
     watch,
@@ -72,6 +72,75 @@ const IGNORED_EXE_PREFIXES: &[&str] = &[
     "ue4prereqsetup",
     "ueprereqsetup",
 ];
+
+/// Basename substrings marking likely game launchers, crash handlers, or anti-cheat helpers.
+const DEMOTED_EXE_SUBSTRINGS: &[&str] = &[
+    "launcher",
+    "crash",
+    "updater",
+    "redist",
+    "setup",
+    "bootstrapper",
+    "eac_",
+    "battleye",
+];
+
+/// Subset of `/proc/<pid>/environ` fields needed for game classification without map allocations.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ProcessEnv {
+    pub steam_app_id: Option<SteamAppId>,
+    pub steam_compat_app_id: Option<SteamAppId>,
+    pub is_non_steam_env: bool,
+    pub compat_data_path: Option<PathBuf>,
+    pub proton_dir: Option<PathBuf>,
+}
+
+impl ProcessEnv {
+    /// Extracts the five Steam/Proton environment fields from raw NUL-separated bytes.
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        let mut env = Self::default();
+        for entry in bytes.split(|&b| b == 0).filter(|slice| !slice.is_empty()) {
+            let Some((key, val)) = entry.split_once(|&b| b == b'=') else {
+                continue;
+            };
+            match key {
+                b"SteamAppId" => {
+                    env.steam_app_id = parse_app_id_bytes(val);
+                }
+                b"STEAM_COMPAT_APP_ID" => {
+                    env.steam_compat_app_id = parse_app_id_bytes(val);
+                }
+                b"SteamGameId" => {
+                    env.is_non_steam_env = core::str::from_utf8(val)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .is_some_and(|id| id > u64::from(u32::MAX));
+                }
+                b"STEAM_COMPAT_DATA_PATH" if !val.is_empty() => {
+                    env.compat_data_path =
+                        Some(PathBuf::from(String::from_utf8_lossy(val).into_owned()));
+                }
+                b"STEAM_COMPAT_TOOL_PATHS" if !val.is_empty() => {
+                    let first = val.split_once(|&b| b == b':').map_or(val, |(head, _)| head);
+                    if !first.is_empty() {
+                        env.proton_dir =
+                            Some(PathBuf::from(String::from_utf8_lossy(first).into_owned()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        env
+    }
+
+    const fn app_id(&self) -> Option<SteamAppId> {
+        match self.steam_app_id {
+            Some(id) => Some(id),
+            None => self.steam_compat_app_id,
+        }
+    }
+}
 
 /// A game process detected on the Steam Deck, enriched with Proton metadata if applicable.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,48 +209,59 @@ pub fn spawn_game_watcher(
 
             let scan_index = Arc::clone(&steam_index);
             let scan_cfg = Arc::clone(&cfg);
+            let current_hint = last_game_key.clone();
             let detected = tokio::task::spawn_blocking(move || {
-                scan_running_game(&scan_index, &scan_cfg.ignored_exes)
+                scan_running_game_with_hint(
+                    &scan_index,
+                    &scan_cfg.ignored_exes,
+                    current_hint.as_ref(),
+                )
             })
             .await
             .ok()
             .flatten();
 
-            match detected {
-                Some(proc_info) => {
-                    let is_new = last_game_key.as_ref().is_none_or(|(pid, exe_path)| {
-                        *pid != proc_info.pid || exe_path != &proc_info.game.exe_path
-                    });
-                    if is_new {
-                        last_game_key = Some((proc_info.pid, proc_info.game.exe_path.clone()));
-                        tokio::select! {
-                            () = shutdown.cancelled() => break,
-                            res = tx.send(GameEvent::Started(proc_info)) => {
-                                if res.is_err() {
-                                    break;
-                                }
-                            },
-                        }
-                    } else {
-                        let _ = tx.try_send(GameEvent::Heartbeat(proc_info));
-                    }
-                }
-                None => {
-                    if last_game_key.take().is_some() {
-                        tokio::select! {
-                            () = shutdown.cancelled() => break,
-                            res = tx.send(GameEvent::Stopped) => {
-                                if res.is_err() {
-                                    break;
-                                }
-                            },
-                        }
-                    }
-                }
+            if !emit_detected_event(detected, &mut last_game_key, &tx, &shutdown).await {
+                break;
             }
         }
     });
     (rx, handle)
+}
+
+async fn emit_detected_event(
+    detected: Option<DetectedProcess>,
+    last_game_key: &mut Option<(u32, String)>,
+    tx: &mpsc::Sender<GameEvent>,
+    shutdown: &CancellationToken,
+) -> bool {
+    match detected {
+        Some(proc_info) => {
+            let is_new = last_game_key.as_ref().is_none_or(|(pid, exe_path)| {
+                *pid != proc_info.pid || exe_path != &proc_info.game.exe_path
+            });
+            if is_new {
+                *last_game_key = Some((proc_info.pid, proc_info.game.exe_path.clone()));
+                tokio::select! {
+                    () = shutdown.cancelled() => false,
+                    res = tx.send(GameEvent::Started(proc_info)) => res.is_ok(),
+                }
+            } else {
+                let _ = tx.try_send(GameEvent::Heartbeat(proc_info));
+                true
+            }
+        }
+        None => {
+            if last_game_key.take().is_some() {
+                tokio::select! {
+                    () = shutdown.cancelled() => false,
+                    res = tx.send(GameEvent::Stopped) => res.is_ok(),
+                }
+            } else {
+                true
+            }
+        }
+    }
 }
 
 /// Scans `/proc` for active native Steam, Proton, or non-Steam game processes.
@@ -189,6 +269,14 @@ pub fn spawn_game_watcher(
 pub fn scan_running_game(
     steam_index: &SteamLibraryIndex,
     extra_ignored: &[String],
+) -> Option<DetectedProcess> {
+    scan_running_game_with_hint(steam_index, extra_ignored, None)
+}
+
+fn scan_running_game_with_hint(
+    steam_index: &SteamLibraryIndex,
+    extra_ignored: &[String],
+    current_hint: Option<&(u32, String)>,
 ) -> Option<DetectedProcess> {
     let entries = fs::read_dir("/proc").ok()?;
     let mut best: Option<DetectedProcess> = None;
@@ -212,21 +300,22 @@ pub fn scan_running_game(
         }
 
         let environ_bytes = fs::read(proc_dir.join("environ")).unwrap_or_default();
-        let environ = parse_proc_environ(&environ_bytes);
+        let env = ProcessEnv::from_bytes(&environ_bytes);
         let exe_link = fs::read_link(proc_dir.join("exe")).ok();
 
         if let Some(detected) = classify_process(
             pid,
             &cmdline,
             exe_link.as_deref(),
-            &environ,
+            &env,
             steam_index,
             extra_ignored,
         ) {
-            // Prefer Proton games with an explicit `.exe` and known Steam AppID.
             let should_replace = match &best {
                 None => true,
-                Some(prev) => process_priority(&detected) > process_priority(prev),
+                Some(prev) => {
+                    candidate_rank(&detected, current_hint) > candidate_rank(prev, current_hint)
+                }
             };
             if should_replace {
                 best = Some(detected);
@@ -237,16 +326,40 @@ pub fn scan_running_game(
     best
 }
 
+fn candidate_rank(
+    proc_info: &DetectedProcess,
+    current_hint: Option<&(u32, String)>,
+) -> (u8, bool, Reverse<u32>) {
+    let is_current = current_hint.is_some_and(|(pid, exe_path)| {
+        *pid == proc_info.pid && exe_path == &proc_info.game.exe_path
+    });
+    (
+        process_priority(proc_info),
+        is_current,
+        Reverse(proc_info.pid),
+    )
+}
+
 fn process_priority(proc_info: &DetectedProcess) -> u8 {
     let mut score = 1_u8;
     if proc_info.game.is_proton {
-        score += 2;
+        score += 4;
     }
     if proc_info.game.app_id.is_some() {
-        score += 2;
+        score += 4;
     }
     if proc_info.game.install_dir.is_some() {
-        score += 1;
+        score += 2;
+    }
+    if is_in_steamapps_common(&proc_info.game.exe_path) {
+        score += 2;
+    }
+    let lower_base = proc_info.game.exe_name.to_ascii_lowercase();
+    if DEMOTED_EXE_SUBSTRINGS
+        .iter()
+        .any(|needle| lower_base.contains(needle))
+    {
+        score = score.saturating_sub(5);
     }
     score
 }
@@ -261,56 +374,25 @@ pub fn parse_proc_cmdline(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// Parses NUL-separated `/proc/<pid>/environ` bytes into a key-value map.
-#[must_use]
-pub fn parse_proc_environ(bytes: &[u8]) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for entry in bytes.split(|&b| b == 0).filter(|slice| !slice.is_empty()) {
-        if let Some((k, v)) = entry.split_once(|&b| b == b'=') {
-            map.insert(
-                String::from_utf8_lossy(k).into_owned(),
-                String::from_utf8_lossy(v).into_owned(),
-            );
-        }
-    }
-    map
-}
-
 /// Classifies a single Linux process into a [`DetectedProcess`] if it looks like a game.
 #[must_use]
 pub fn classify_process(
     pid: u32,
     cmdline: &[String],
     exe_link: Option<&Path>,
-    environ: &HashMap<String, String>,
+    env: &ProcessEnv,
     steam_index: &SteamLibraryIndex,
     extra_ignored: &[String],
 ) -> Option<DetectedProcess> {
-    let compat_data_path = environ
-        .get("STEAM_COMPAT_DATA_PATH")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let proton_dir = environ
-        .get("STEAM_COMPAT_TOOL_PATHS")
-        .and_then(|s| s.split(':').next())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-
-    let app_id = parse_steam_app_id(environ);
-    let raw_game_id = environ
-        .get("SteamGameId")
-        .and_then(|s| s.trim().parse::<u64>().ok());
-    let is_non_steam_env = raw_game_id.is_some_and(|id| id > u64::from(u32::MAX));
+    let app_id = env.app_id();
 
     // Check Proton / Wine `.exe` invocation first.
-    if let Some((exe_idx, exe_arg)) = find_windows_exe_arg(cmdline) {
+    if let Some((exe_idx, exe_arg)) = find_windows_exe_arg(cmdline, extra_ignored) {
         let exe_name = extract_basename(exe_arg);
-        if !is_ignored_exe(&exe_name, extra_ignored)
-            && (compat_data_path.is_some()
-                || app_id.is_some()
-                || is_non_steam_env
-                || exe_arg.to_ascii_lowercase().contains("steamapps/common/")
-                || exe_arg.to_ascii_lowercase().contains("steamapps\\common\\"))
+        if env.compat_data_path.is_some()
+            || app_id.is_some()
+            || env.is_non_steam_env
+            || is_in_steamapps_common(exe_arg)
         {
             let manifest = app_id.and_then(|id| steam_index.by_app_id(id)).or_else(|| {
                 extract_install_dir_from_path(exe_arg)
@@ -333,11 +415,11 @@ pub fn classify_process(
                     exe_path: exe_arg.clone(),
                     exe_name,
                     is_proton: true,
-                    is_non_steam: is_non_steam_env || (manifest.is_none() && app_id.is_none()),
+                    is_non_steam: env.is_non_steam_env || (manifest.is_none() && app_id.is_none()),
                     launch_args: cmdline.get(exe_idx + 1..).unwrap_or(&[]).to_vec(),
                 },
-                compat_data_path,
-                proton_dir,
+                compat_data_path: env.compat_data_path.clone(),
+                proton_dir: env.proton_dir.clone(),
             });
         }
     }
@@ -351,9 +433,7 @@ pub fn classify_process(
         return None;
     }
 
-    let in_steamapps = exe_path_str
-        .to_ascii_lowercase()
-        .contains("/steamapps/common/");
+    let in_steamapps = is_in_steamapps_common(&exe_path_str);
     let shortcut = steam_index.match_non_steam_shortcut(&exe_path_str);
 
     if !in_steamapps && shortcut.is_none() {
@@ -381,34 +461,49 @@ pub fn classify_process(
             exe_path: exe_path_str,
             exe_name,
             is_proton: false,
-            is_non_steam: is_non_steam_env || (manifest.is_none() && shortcut.is_some()),
+            is_non_steam: env.is_non_steam_env || (manifest.is_none() && shortcut.is_some()),
             launch_args: cmdline.get(1..).unwrap_or(&[]).to_vec(),
         },
-        compat_data_path,
-        proton_dir,
+        compat_data_path: env.compat_data_path.clone(),
+        proton_dir: env.proton_dir.clone(),
     })
 }
 
-fn parse_steam_app_id(environ: &HashMap<String, String>) -> Option<SteamAppId> {
-    environ
-        .get("SteamAppId")
-        .or_else(|| environ.get("STEAM_COMPAT_APP_ID"))
+fn parse_app_id_bytes(val: &[u8]) -> Option<SteamAppId> {
+    core::str::from_utf8(val)
+        .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|&id| id > 0)
         .map(SteamAppId)
 }
 
-fn find_windows_exe_arg(cmdline: &[String]) -> Option<(usize, &String)> {
-    // Skip wrapper args that merely specify paths to `.exe` installers or Proton tools.
+fn is_in_steamapps_common(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("steamapps/common/") || lower.contains("steamapps\\common\\")
+}
+
+fn find_windows_exe_arg<'a>(
+    cmdline: &'a [String],
+    extra_ignored: &[String],
+) -> Option<(usize, &'a String)> {
+    let mut fallback: Option<(usize, &'a String)> = None;
     for (idx, arg) in cmdline.iter().enumerate() {
-        if Path::new(arg)
+        let is_exe = Path::new(arg)
             .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-        {
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+        if !is_exe {
+            continue;
+        }
+        let base = extract_basename(arg);
+        if is_ignored_exe(&base, extra_ignored) {
+            continue;
+        }
+        if is_in_steamapps_common(arg) {
             return Some((idx, arg));
         }
+        fallback.get_or_insert((idx, arg));
     }
-    None
+    fallback
 }
 
 fn is_ignored_exe(exe_name: &str, extra_ignored: &[String]) -> bool {
@@ -475,11 +570,8 @@ mod tests {
         .expect("parse elden ring manifest");
         steam_index.insert_manifest(manifest);
 
-        let mut env = HashMap::new();
-        env.insert("SteamAppId".to_owned(), "1245620".to_owned());
-        env.insert(
-            "STEAM_COMPAT_DATA_PATH".to_owned(),
-            "/home/deck/.local/share/Steam/steamapps/compatdata/1245620".to_owned(),
+        let env = ProcessEnv::from_bytes(
+            b"SteamAppId=1245620\0STEAM_COMPAT_DATA_PATH=/home/deck/.local/share/Steam/steamapps/compatdata/1245620\0",
         );
 
         let helper_cmd = vec!["C:\\windows\\system32\\winedevice.exe".to_owned()];
@@ -505,9 +597,49 @@ mod tests {
     }
 
     #[test]
+    fn skips_ignored_wrapper_exe_args() {
+        let steam_index = SteamLibraryIndex::default();
+        let env = ProcessEnv::from_bytes(b"SteamAppId=999\0");
+        let cmd = vec![
+            "C:\\windows\\system32\\start.exe".to_owned(),
+            "/unix".to_owned(),
+            "Z:\\steamapps\\common\\CoolGame\\CoolGame.exe".to_owned(),
+            "-dx12".to_owned(),
+        ];
+        let detected = classify_process(55, &cmd, None, &env, &steam_index, &[])
+            .expect("skip start.exe and detect CoolGame.exe");
+        assert_eq!(detected.game.exe_name, "CoolGame.exe");
+        assert_eq!(detected.game.launch_args, vec!["-dx12".to_owned()]);
+    }
+
+    #[test]
+    fn demotes_launchers_and_applies_sticky_tie_breaking() {
+        let steam_index = SteamLibraryIndex::default();
+        let env = ProcessEnv::from_bytes(b"SteamAppId=1091500\0");
+        let launcher_cmd =
+            vec!["Z:\\steamapps\\common\\Cyberpunk 2077\\REDprelauncher.exe".to_owned()];
+        let game_cmd =
+            vec!["Z:\\steamapps\\common\\Cyberpunk 2077\\bin\\x64\\Cyberpunk2077.exe".to_owned()];
+
+        let launcher =
+            classify_process(100, &launcher_cmd, None, &env, &steam_index, &[]).expect("launcher");
+        let game = classify_process(200, &game_cmd, None, &env, &steam_index, &[]).expect("game");
+        assert!(candidate_rank(&game, None) > candidate_rank(&launcher, None));
+
+        let game_b = DetectedProcess {
+            pid: 300,
+            ..game.clone()
+        };
+        let hint = (300, game_b.game.exe_path.clone());
+        assert!(candidate_rank(&game_b, Some(&hint)) > candidate_rank(&game, Some(&hint)));
+        // Without a hint, lower PID wins deterministically.
+        assert!(candidate_rank(&game, None) > candidate_rank(&game_b, None));
+    }
+
+    #[test]
     fn ignores_exact_helpers_without_matching_game_prefixes() {
         let steam_index = SteamLibraryIndex::default();
-        let env = HashMap::new();
+        let env = ProcessEnv::default();
 
         let sh_exe = Path::new("/home/deck/.local/share/Steam/steamapps/common/Tool/sh");
         assert!(
@@ -559,8 +691,7 @@ mod tests {
     #[test]
     fn classifies_native_linux_steam_game() {
         let steam_index = SteamLibraryIndex::default();
-        let mut env = HashMap::new();
-        env.insert("SteamAppId".to_owned(), "620".to_owned());
+        let env = ProcessEnv::from_bytes(b"SteamAppId=620\0");
 
         let exe =
             Path::new("/home/deck/.local/share/Steam/steamapps/common/Portal 2/portal2_linux");

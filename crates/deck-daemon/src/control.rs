@@ -1,65 +1,220 @@
+use serde::ser::SerializeMap;
 use serde::{
     Deserialize,
     Serialize,
+    Serializer,
 };
-use serde_json::Value;
+use serde_json::{
+    Map,
+    Value,
+};
+
+/// Partial configuration update accepted by `update_config`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ConfigPatch {
+    pub enabled: Option<bool>,
+    pub stub_relay_enabled: Option<bool>,
+    pub ipc_tunnel_enabled: Option<bool>,
+    pub proton_auto_bridge: Option<bool>,
+    pub poll_interval_ms: Option<u64>,
+    pub ipc_bridge_port: Option<u16>,
+    pub device_name: Option<String>,
+}
+
+/// Parameters accepted by `pair_pc`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PairParams {
+    pub host: String,
+    pub port: u16,
+    pub pin: String,
+}
+
+/// Parameters accepted by `connect_manual`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ManualConnectParams {
+    pub host: String,
+    pub port: u16,
+    pub token: String,
+}
+
+/// Typed NDJSON RPC method decoded from Decky `main.py`.
+#[derive(Debug, Clone)]
+pub enum RpcCall {
+    GetState,
+    DiscoverPcs,
+    PairPc(PairParams),
+    ConnectManual(ManualConnectParams),
+    UnpairPc,
+    UpdateConfig(ConfigPatch),
+    RefreshPcDb,
+    GetLaunchOptionCmd,
+    Shutdown,
+}
 
 /// Incoming newline-delimited JSON-RPC request from Decky `main.py`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RpcRequest {
     pub id: u64,
-    pub method: String,
-    #[serde(default)]
-    pub params: Value,
+    pub call: RpcCall,
+}
+
+/// Parses a raw NDJSON line into a typed [`RpcRequest`].
+///
+/// On error, returns `(Some(id), message)` whenever the line contained a valid numeric `id` so
+/// the caller can respond immediately instead of timing out the supervisor.
+pub fn parse_rpc_request(line: &str) -> Result<RpcRequest, (Option<u64>, String)> {
+    let value: Value = serde_json::from_str(line).map_err(|err| (None, err.to_string()))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| (None, "RPC request must be a JSON object".to_owned()))?;
+    let id = obj
+        .get("id")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| (None, "RPC request missing numeric `id`".to_owned()))?;
+    let method = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .ok_or_else(|| (Some(id), "RPC request missing string `method`".to_owned()))?;
+    let params = obj
+        .get("params")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+
+    let call = match method {
+        "get_state" => RpcCall::GetState,
+        "discover_pcs" => RpcCall::DiscoverPcs,
+        "pair_pc" => RpcCall::PairPc(
+            serde_json::from_value(params).map_err(|err| (Some(id), err.to_string()))?,
+        ),
+        "connect_manual" => RpcCall::ConnectManual(
+            serde_json::from_value(params).map_err(|err| (Some(id), err.to_string()))?,
+        ),
+        "unpair_pc" => RpcCall::UnpairPc,
+        "update_config" => RpcCall::UpdateConfig(
+            serde_json::from_value(params).map_err(|err| (Some(id), err.to_string()))?,
+        ),
+        "refresh_pc_db" => RpcCall::RefreshPcDb,
+        "get_launch_option_cmd" => RpcCall::GetLaunchOptionCmd,
+        "shutdown" => RpcCall::Shutdown,
+        other => return Err((Some(id), format!("unknown method `{other}`"))),
+    };
+
+    Ok(RpcRequest { id, call })
 }
 
 /// Outgoing newline-delimited JSON-RPC response or unsolicited event.
-#[derive(Debug, Clone, Serialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone)]
 pub enum RpcOutbound {
-    Response {
-        id: u64,
-        ok: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        result: Option<Value>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    },
-    Event {
-        event: &'static str,
-        payload: Value,
-    },
+    Ok { id: u64, result: Value },
+    Err { id: u64, error: String },
+    Event { event: &'static str, payload: Value },
 }
 
 impl RpcOutbound {
     /// Constructs a successful response envelope.
     #[must_use]
-    pub fn ok(id: u64, result: Value) -> Self {
-        Self::Response {
-            id,
-            ok: true,
-            result: Some(result),
-            error: None,
-        }
+    pub const fn ok(id: u64, result: Value) -> Self {
+        Self::Ok { id, result }
     }
 
     /// Constructs an error response envelope.
     #[must_use]
-    pub fn err(id: u64, error: String) -> Self {
-        Self::Response {
-            id,
-            ok: false,
-            result: None,
-            error: Some(error),
-        }
+    pub const fn err(id: u64, error: String) -> Self {
+        Self::Err { id, error }
     }
 
     /// Constructs an unsolicited `state_changed` event envelope.
     #[must_use]
-    pub fn state_changed(payload: Value) -> Self {
+    pub const fn state_changed(payload: Value) -> Self {
         Self::Event {
             event: "state_changed",
             payload,
         }
+    }
+}
+
+impl Serialize for RpcOutbound {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Ok { id, result } => {
+                let mut map = serializer.serialize_map(Some(3))?;
+                map.serialize_entry("id", id)?;
+                map.serialize_entry("ok", &true)?;
+                map.serialize_entry("result", result)?;
+                map.end()
+            }
+            Self::Err { id, error } => {
+                let mut map = serializer.serialize_map(Some(3))?;
+                map.serialize_entry("id", id)?;
+                map.serialize_entry("ok", &false)?;
+                map.serialize_entry("error", error)?;
+                map.end()
+            }
+            Self::Event { event, payload } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("event", event)?;
+                map.serialize_entry("payload", payload)?;
+                map.end()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn parses_all_rpc_methods_with_and_without_params() {
+        let cases = [
+            r#"{"id":1,"method":"get_state","params":{}}"#,
+            r#"{"id":2,"method":"get_state"}"#,
+            r#"{"id":3,"method":"discover_pcs","params":{}}"#,
+            r#"{"id":4,"method":"pair_pc","params":{"host":"10.0.0.2","port":48721,"pin":"123456"}}"#,
+            r#"{"id":5,"method":"connect_manual","params":{"host":"10.0.0.2","port":48721,"token":"abc"}}"#,
+            r#"{"id":6,"method":"unpair_pc","params":{}}"#,
+            r#"{"id":7,"method":"update_config","params":{"enabled":false}}"#,
+            r#"{"id":8,"method":"refresh_pc_db"}"#,
+            r#"{"id":9,"method":"get_launch_option_cmd","params":{}}"#,
+            r#"{"id":10,"method":"shutdown","params":{}}"#,
+        ];
+
+        for (idx, raw) in cases.iter().enumerate() {
+            let req = parse_rpc_request(raw).expect("valid rpc request");
+            assert_eq!(req.id, (idx + 1) as u64);
+        }
+    }
+
+    #[test]
+    fn reports_id_on_malformed_method_or_params() {
+        let err = parse_rpc_request(r#"{"id":42,"method":"unknown","params":{}}"#)
+            .expect_err("unknown method");
+        assert_eq!(err.0, Some(42));
+        assert!(err.1.contains("unknown"));
+
+        let err = parse_rpc_request(r#"{"id":43,"method":"pair_pc","params":{"host":"10.0.0.2"}}"#)
+            .expect_err("missing params");
+        assert_eq!(err.0, Some(43));
+
+        let err = parse_rpc_request("not json").expect_err("invalid json");
+        assert_eq!(err.0, None);
+    }
+
+    #[test]
+    fn serializes_outbound_envelopes_matching_ndjson_schema() {
+        let ok = serde_json::to_value(RpcOutbound::ok(1, json!({"a": 1}))).expect("ok json");
+        assert_eq!(ok, json!({"id": 1, "ok": true, "result": {"a": 1}}));
+
+        let err = serde_json::to_value(RpcOutbound::err(2, "boom".to_owned())).expect("err json");
+        assert_eq!(err, json!({"id": 2, "ok": false, "error": "boom"}));
+
+        let evt = serde_json::to_value(RpcOutbound::state_changed(json!({"connected": true})))
+            .expect("evt json");
+        assert_eq!(
+            evt,
+            json!({"event": "state_changed", "payload": {"connected": true}})
+        );
     }
 }

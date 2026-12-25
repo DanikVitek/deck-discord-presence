@@ -1,7 +1,3 @@
-use core::hash::{
-    Hash,
-    Hasher,
-};
 use std::fs;
 use std::path::{
     Path,
@@ -9,47 +5,15 @@ use std::path::{
 };
 
 use deck_discord_protocol::SteamAppId;
+use deck_discord_protocol::text::{
+    AsciiCaseInsensitiveKey,
+    AsciiCaseInsensitiveRef,
+};
 use hashbrown::hash_map::EntryRef;
 use hashbrown::{
-    Equivalent,
     HashMap,
+    HashSet,
 };
-
-#[derive(Debug, Clone, Eq)]
-struct AsciiCaseInsensitiveKey(String);
-
-impl PartialEq for AsciiCaseInsensitiveKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.eq_ignore_ascii_case(&other.0)
-    }
-}
-
-impl Hash for AsciiCaseInsensitiveKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        hash_ascii_lowercase(&self.0, state);
-    }
-}
-
-struct AsciiCaseInsensitiveRef<'a>(&'a str);
-
-impl Hash for AsciiCaseInsensitiveRef<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        hash_ascii_lowercase(self.0, state);
-    }
-}
-
-impl Equivalent<AsciiCaseInsensitiveKey> for AsciiCaseInsensitiveRef<'_> {
-    fn equivalent(&self, key: &AsciiCaseInsensitiveKey) -> bool {
-        self.0.eq_ignore_ascii_case(&key.0)
-    }
-}
-
-fn hash_ascii_lowercase<H: Hasher>(s: &str, state: &mut H) {
-    for b in s.bytes() {
-        state.write_u8(b.to_ascii_lowercase());
-    }
-    state.write_u8(0xff);
-}
 
 /// Metadata extracted from a Steam `appmanifest_<appid>.acf` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,28 +43,36 @@ impl SteamLibraryIndex {
     /// Scans the user's Steam installation (including microSD / secondary libraries).
     #[must_use]
     pub fn load_from_home(home: &Path) -> Self {
-        let mut steam_roots = vec![
+        let raw_roots = [
             home.join(".local/share/Steam"),
             home.join(".steam/steam"),
             home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
         ];
-        steam_roots.retain(|p| p.is_dir());
+        let mut seen_roots = HashSet::new();
+        let steam_roots: Vec<PathBuf> = raw_roots
+            .into_iter()
+            .filter(|p| p.is_dir())
+            .map(|p| fs::canonicalize(&p).unwrap_or(p))
+            .filter(|p| seen_roots.insert(p.clone()))
+            .collect();
 
         let mut index = Self::default();
-        let mut seen_libraries = Vec::new();
+        let mut seen_libraries = HashSet::new();
 
         for root in &steam_roots {
             let main_steamapps = root.join("steamapps");
-            if main_steamapps.is_dir() && !seen_libraries.contains(&main_steamapps) {
-                seen_libraries.push(main_steamapps.clone());
-            }
+            if main_steamapps.is_dir() {
+                let canon = fs::canonicalize(&main_steamapps).unwrap_or(main_steamapps);
+                seen_libraries.insert(canon.clone());
 
-            let vdf_path = main_steamapps.join("libraryfolders.vdf");
-            if let Ok(content) = fs::read_to_string(&vdf_path) {
-                for lib_path in parse_library_folders_vdf(&content) {
-                    let steamapps = lib_path.join("steamapps");
-                    if steamapps.is_dir() && !seen_libraries.contains(&steamapps) {
-                        seen_libraries.push(steamapps);
+                let vdf_path = canon.join("libraryfolders.vdf");
+                if let Ok(content) = fs::read_to_string(&vdf_path) {
+                    for lib_path in parse_library_folders_vdf(&content) {
+                        let steamapps = lib_path.join("steamapps");
+                        if steamapps.is_dir() {
+                            let canon_lib = fs::canonicalize(&steamapps).unwrap_or(steamapps);
+                            seen_libraries.insert(canon_lib);
+                        }
                     }
                 }
             }
@@ -153,7 +125,7 @@ impl SteamLibraryIndex {
             }
             EntryRef::Vacant(slot) => {
                 slot.insert_with_key(
-                    AsciiCaseInsensitiveKey(manifest.install_dir.clone()),
+                    AsciiCaseInsensitiveKey::new(manifest.install_dir.clone()),
                     manifest.app_id,
                 );
             }
@@ -273,12 +245,19 @@ pub fn parse_shortcuts_vdf(bytes: &[u8]) -> Vec<NonSteamShortcut> {
                     map.insert(key.to_ascii_lowercase(), val);
                 }
             }
-            0x02 => {
-                // 32-bit integer value
+            0x02 | 0x03 | 0x04 | 0x06 => {
+                // 32-bit integer, float, pointer, or color value
                 if read_c_string(bytes, &mut pos).is_none() || pos + 4 > bytes.len() {
                     break;
                 }
                 pos += 4;
+            }
+            0x07 | 0x0a => {
+                // 64-bit integer value
+                if read_c_string(bytes, &mut pos).is_none() || pos + 8 > bytes.len() {
+                    break;
+                }
+                pos += 8;
             }
             0x08 => {
                 // End of object map
@@ -414,6 +393,7 @@ mod tests {
         buf.extend_from_slice(b"\x00shortcuts\x00");
         buf.extend_from_slice(b"\x000\x00");
         buf.extend_from_slice(b"\x02appid\x00\x01\x02\x03\x04");
+        buf.extend_from_slice(b"\x07extra64\x00\x01\x02\x03\x04\x05\x06\x07\x08");
         buf.extend_from_slice(b"\x01AppName\x00Cool Indie\x00");
         buf.extend_from_slice(b"\x01Exe\x00\"/home/deck/Games/cool.exe\"\x00");
         buf.extend_from_slice(b"\x01StartDir\x00/home/deck/Games\x00");
