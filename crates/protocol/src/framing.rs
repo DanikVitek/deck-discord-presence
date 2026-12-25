@@ -1,3 +1,9 @@
+use std::io::{
+    self,
+    ErrorKind,
+    IoSlice,
+};
+
 use tokio::io::{
     AsyncRead,
     AsyncReadExt,
@@ -122,8 +128,10 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 self.cursor = 0;
             }
 
-            let mut chunk = [0_u8; READ_CHUNK_LEN];
-            let n = self.reader.read(&mut chunk).await?;
+            if self.buf.capacity() - self.buf.len() < READ_CHUNK_LEN {
+                self.buf.reserve(READ_CHUNK_LEN);
+            }
+            let n = self.reader.read_buf(&mut self.buf).await?;
             if n == 0 {
                 let remaining = self.buf.len() - self.cursor;
                 if remaining == 0 {
@@ -142,12 +150,11 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                     actual: remaining,
                 });
             }
-            self.buf.extend_from_slice(&chunk[..n]);
         }
     }
 }
 
-/// Writes a single frame to `writer` as one coalesced buffer write and flushes it.
+/// Writes a single frame to `writer` without allocating an intermediate staging buffer.
 pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &Frame,
@@ -173,16 +180,49 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
         max: MAX_FRAME_LEN,
     })?;
 
-    let mut wire = Vec::with_capacity(HEADER_LEN + body_len);
-    wire.extend_from_slice(&len_u32.to_be_bytes());
-    wire.push(tag);
-    if let Some(ch) = channel {
-        wire.extend_from_slice(&ch.0.to_be_bytes());
-    }
-    wire.extend_from_slice(payload);
+    let mut header = [0_u8; 9];
+    header[..4].copy_from_slice(&len_u32.to_be_bytes());
+    header[4] = tag;
+    let header_len = if let Some(ch) = channel {
+        header[5..9].copy_from_slice(&ch.0.to_be_bytes());
+        9
+    } else {
+        5
+    };
 
-    writer.write_all(&wire).await?;
+    write_vectored_pair(writer, &header[..header_len], payload).await?;
     writer.flush().await?;
+    Ok(())
+}
+
+async fn write_vectored_pair<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    mut first: &[u8],
+    mut second: &[u8],
+) -> io::Result<()> {
+    while !first.is_empty() || !second.is_empty() {
+        let written = if first.is_empty() {
+            writer.write(second).await?
+        } else if second.is_empty() {
+            writer.write(first).await?
+        } else {
+            writer
+                .write_vectored(&[IoSlice::new(first), IoSlice::new(second)])
+                .await?
+        };
+        if written == 0 {
+            return Err(io::Error::new(
+                ErrorKind::WriteZero,
+                "failed to write whole frame buffer",
+            ));
+        }
+        if written < first.len() {
+            first = &first[written..];
+        } else {
+            second = &second[written - first.len()..];
+            first = &[];
+        }
+    }
     Ok(())
 }
 
@@ -224,6 +264,7 @@ mod tests {
         AsyncWriteExt,
         ReadBuf,
     };
+    use tokio::sync::oneshot;
 
     use super::*;
 
@@ -300,7 +341,7 @@ mod tests {
         let split = 7; // inside header + channel prefix
 
         writer.write_all(&wire[..split]).await.expect("write part1");
-        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        let (tx, mut rx) = oneshot::channel::<()>();
         let _ = tx.send(());
 
         // Sibling branch wins after FrameReader has consumed the first partial bytes.
@@ -366,5 +407,37 @@ mod tests {
             .await
             .expect_err("oversized frame should fail");
         assert!(matches!(err, ProtocolError::FrameTooLarge { .. }));
+    }
+
+    #[tokio::test]
+    async fn round_trip_over_tiny_duplex_partial_vectored_writes() {
+        let frames = vec![
+            Frame::client_message(&ClientMessage::Ping).expect("encode ping"),
+            Frame::IpcOpen(ChannelId(99)),
+            Frame::IpcData {
+                channel: ChannelId(99),
+                payload: b"abcdefghijklmnopqrstuvwxyz0123456789".to_vec(),
+            },
+            Frame::IpcClose(ChannelId(99)),
+        ];
+        let to_send = frames.clone();
+        let (mut writer, reader) = tokio::io::duplex(3);
+        let send_task = tokio::spawn(async move {
+            for frame in &to_send {
+                write_frame(&mut writer, frame).await.expect("write frame");
+            }
+        });
+
+        let mut frame_reader = FrameReader::new(reader);
+        for expected in frames {
+            let actual = frame_reader
+                .read_frame()
+                .await
+                .expect("read frame")
+                .expect("frame present");
+            assert_eq!(actual, expected);
+        }
+        send_task.await.expect("sender finished");
+        assert!(frame_reader.read_frame().await.expect("eof").is_none());
     }
 }
